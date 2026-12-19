@@ -21,6 +21,7 @@ export const commandModules: CommandModule[] = [
   { key: "portfolio_review", label: "组合复核" },
   { key: "dragon_tiger", label: "龙虎榜" },
   { key: "limit_up_strategy_review", label: "涨停复盘" },
+  { key: "limit_up_pool", label: "涨停池" },
   { key: "operations_check", label: "运行审计" },
   { key: "artifact_catalog", label: "产物目录" }
 ];

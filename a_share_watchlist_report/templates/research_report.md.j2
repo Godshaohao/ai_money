@@ -1,0 +1,122 @@
+# {{ identity.symbol }} {{ identity.name or "未命名股票" }} 投研复核报告
+
+> 仅用于投研复核。本文档整理本地证据、数据来源、质量缺口和复核问题，不生成交易指令或自动执行动作。
+
+{% set sections = research_sections | default({}) %}
+{% set status_labels = {
+  "active_review": "复核中",
+  "watch_review": "观察复核",
+  "risk_review": "风险复核",
+  "data_review": "数据复核",
+  "observed": "已发生",
+  "available": "可用",
+  "missing": "缺失",
+  "partial": "部分可用"
+} %}
+
+## 复核结论
+
+- 复核状态：{{ summary.review_state }}
+- 行业题材：{{ identity.industry or "未分类" }}
+- 数据质量：{{ "正常" if summary.data_quality_ok else "待复核" }}
+- 摘要：{{ summary.headline }}
+
+## 关键证据
+
+{% for item in analysis.review_brief.evidence_metrics %}
+- {{ item.label }}：{{ item.value }}{% if item.note %}（{{ item.note }}）{% endif %}
+{% endfor %}
+
+## 最新涨停事件
+
+{% if analysis.event_timeline %}
+{% for event in analysis.event_timeline[:5] %}
+- {{ event.trade_date }}：{{ event.event_profile }}，{{ event.streak_count }} 连板，炸板 {{ event.break_count }} 次，成交额 {{ event.amount_text }}，封单 {{ event.seal_amount_text }}
+{% endfor %}
+{% else %}
+- 暂无涨停事件。
+{% endif %}
+
+## 题材梯队
+
+- 板块：{{ analysis.sector_position.industry or identity.industry or "未分类" }}
+- 位置：{{ analysis.sector_position.position_summary or "暂无梯队记录" }}
+- 代表股：{{ analysis.sector_position.leader_names | join("，") if analysis.sector_position.leader_names else "暂无" }}
+- 当前个股是否代表股：{{ "是" if analysis.sector_position.stock_is_leader else "否" }}
+
+## 策略证据
+
+{% if analysis.strategy.candidates %}
+{% for candidate in analysis.strategy.candidates[:5] %}
+- {{ candidate.module }}：{{ candidate.label }}，分数 {{ candidate.score }}，原因：{{ candidate.reason }}
+{% endfor %}
+{% else %}
+- 暂无策略候选证据。
+{% endif %}
+
+## 研究假设追踪
+
+{% if sections.thesis_tracker %}
+{% for item in sections.thesis_tracker[:5] %}
+- {{ item.title }}：{{ item.thesis }}（状态：{{ item.get("status_label") or status_labels.get(item.get("status"), item.get("status", "待复核")) }}）
+  - 证据：{{ item.evidence | join("；") if item.evidence else "暂无" }}
+  - 反证：{{ item.counter_evidence | join("；") if item.counter_evidence else "暂无" }}
+  - 失效条件：{{ item.invalidation_criteria | join("；") if item.invalidation_criteria else "暂无" }}
+{% endfor %}
+{% else %}
+- 暂无研究假设。
+{% endif %}
+
+## 催化日历
+
+{% if sections.catalyst_calendar %}
+{% for item in sections.catalyst_calendar[:8] %}
+- {{ item.date or "无日期" }}：{{ item.category }}，{{ item.title }}；复核重点：{{ item.review_focus }}；来源：{{ item.source }}
+{% endfor %}
+{% else %}
+- 暂无催化事件。
+{% endif %}
+
+## 图表注册表
+
+{% if sections.chart_registry %}
+{% for chart in sections.chart_registry %}
+- {{ chart.title }}：{{ chart.get("status_label") or status_labels.get(chart.get("status"), chart.get("status", "待复核")) }}，{{ chart.chart_type }}；用途：{{ chart.purpose }}；来源：{{ chart.source_names | join("，") }}{% if chart.gap_reason %}；缺口：{{ chart.gap_reason }}{% endif %}
+{% endfor %}
+{% else %}
+- 暂无图表配置。
+{% endif %}
+
+## 风险与待复核问题
+
+{% for note in analysis.review_brief.risk_notes %}
+- {{ note }}
+{% endfor %}
+
+{% for action in analysis.review_brief.next_actions %}
+- 待办：{{ action }}
+{% endfor %}
+
+## 来源日志
+
+{% if source_log.sources %}
+{% for source in source_log.sources %}
+- {{ source.name }}：{{ source.source_type }}，{{ source.row_count }} 行，日期 {{ source.as_of or "未知" }}，路径 `{{ source.path }}`
+{% endfor %}
+{% else %}
+- 暂无可用来源。
+{% endif %}
+
+{% if source_log.errors %}
+### 数据缺口
+
+{% for error in source_log.errors %}
+- {{ error.name }}：{{ error.message }}
+{% endfor %}
+{% endif %}
+
+## 复核边界
+
+- 仅用于投研复核。
+- 需要人工核对原始数据和关键假设。
+- 不连接券商，不生成自动执行动作。

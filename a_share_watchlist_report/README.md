@@ -100,6 +100,42 @@ Open `http://127.0.0.1:5173`.
 
 The frontend does not generate trading orders, target prices, automated actions, or investment recommendations.
 
+## Local Desktop App
+
+Desktop V1 adds a Tauri shell around the existing React workbench and FastAPI backend. It is still local-only: data stays under `data/` and `output/`, and the application does not connect to brokers, produce trade orders, or run automated trading.
+
+Start the desktop backend in one terminal:
+
+```bash
+python scripts/desktop_backend.py
+```
+
+Start the desktop shell in another terminal:
+
+```bash
+cd frontend
+npm install
+npm run tauri:dev
+```
+
+The same browser workflow remains supported:
+
+```bash
+python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+cd frontend
+npm run dev
+```
+
+Useful desktop checks:
+
+```bash
+curl http://127.0.0.1:8000/api/app/status
+cd frontend
+npm run tauri:info
+```
+
+Tauri desktop builds require host system prerequisites such as Rust/Cargo, WebKitGTK, and librsvg on Linux. If `npm run tauri:info` reports missing system packages, install the Tauri prerequisites first, then rerun `npm run tauri:dev`.
+
 ## Local Strategy CLI
 
 After `python run_report.py`, run the strategy review loop:
@@ -157,6 +193,31 @@ For richer single-stock review, prefer `analysis stock` over raw `strategy inspe
 - strategy candidates and evidence
 - dragon-tiger rows when available
 - manual review checklist
+
+## Research Reuse Boundary
+
+V4.5 adds a lightweight research layer adapted from mature equity-research workflows:
+
+- `references/equity_research_template.md`
+- `references/data_source_policy.md`
+- `references/valuation_policy.md`
+- `references/cn_hk_market_policy.md`
+
+The goal is better evidence organization, source attribution, valuation assumptions, and research QA. It remains a local review workflow and does not change the product into a trading or brokerage system.
+
+Generate a single-stock research artifact:
+
+```bash
+python -m src.cli.research build 603538 --json
+```
+
+Read the generated artifact through the backend:
+
+```text
+GET /api/research/stocks/603538
+```
+
+See `docs/research_runbook.md` for the local smoke flow.
 
 ## Local Smoke Check
 

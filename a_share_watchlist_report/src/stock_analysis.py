@@ -3,12 +3,17 @@ from typing import Any
 
 import pandas as pd
 
-from backend.repositories.sqlite_repo import StrategyRepository
 from src.cli.json_contract import FORBIDDEN_OUTPUTS
 from src.sector_echelon import build_sector_echelons
+from src.strategy_lib.registry import build_stock_position_narrative, evaluate_playbooks
 
 
-def build_stock_analysis(symbol: str, output_dir: Path, db_path: Path) -> dict[str, Any]:
+def build_stock_analysis(
+    symbol: str,
+    output_dir: Path,
+    strategy_detail: dict[str, Any] | None = None,
+    chart: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     normalized_symbol = str(symbol).zfill(6)
     limit_up_pool = _read_csv(Path(output_dir) / "limit_up_pool.csv")
     limit_up_review = _read_csv(Path(output_dir) / "limit_up_strategy_review.csv")
@@ -21,40 +26,58 @@ def build_stock_analysis(symbol: str, output_dir: Path, db_path: Path) -> dict[s
     stock_dragon_tiger = _filter_symbol(dragon_tiger, normalized_symbol)
     identity = _identity(normalized_symbol, stock_limit_events, stock_reviews, stock_excluded)
     sector_echelon = _sector_context(limit_up_pool, stock_limit_events)
-    strategy_detail = StrategyRepository(Path(db_path)).inspect_symbol(normalized_symbol) if Path(db_path).exists() else {
-        "symbol": normalized_symbol,
-        "exists": False,
-        "candidates": [],
-        "evidence": [],
-    }
+    strategy_detail = strategy_detail or empty_strategy_detail(normalized_symbol)
+    chart = chart or {}
     data_quality = _data_quality(stock_excluded, strategy_detail)
     event_timeline = _event_timeline(stock_limit_events)
     sector_position = _sector_position(sector_echelon, identity)
+    data_availability = _data_availability(
+        stock_limit_events,
+        stock_reviews,
+        stock_excluded,
+        stock_dragon_tiger,
+        strategy_detail,
+        sector_position,
+        chart.get("freshness"),
+        normalized_symbol,
+    )
+    playbook_context = {
+        "identity": identity,
+        "data_quality": data_quality,
+        "data_availability": data_availability,
+        "event_timeline": event_timeline,
+        "sector_position": sector_position,
+    }
 
     return {
         "identity": identity,
         "data_quality": data_quality,
-        "data_availability": _data_availability(
-            stock_limit_events,
-            stock_reviews,
-            stock_excluded,
-            stock_dragon_tiger,
-            strategy_detail,
-            sector_position,
-        ),
+        "data_availability": data_availability,
         "review_brief": _review_brief(identity, stock_limit_events, stock_reviews, data_quality, sector_echelon),
+        "stock_position_narrative": build_stock_position_narrative(playbook_context),
         "event_timeline": event_timeline,
         "sector_position": sector_position,
         "limit_up_events": _records(_sort_by_trade_date(stock_limit_events)),
         "limit_up_reviews": _records(_sort_by_trade_date(stock_reviews)),
         "sector_echelon": sector_echelon,
         "strategy": strategy_detail,
+        "playbook_results": evaluate_playbooks(playbook_context, chart=chart),
         "dragon_tiger": _records(_sort_by_trade_date(stock_dragon_tiger)),
         "review_checklist": _review_checklist(stock_limit_events, stock_excluded, strategy_detail, sector_echelon),
         "safety": {
             "analysis_only": True,
             "forbidden_outputs": FORBIDDEN_OUTPUTS,
         },
+    }
+
+
+def empty_strategy_detail(symbol: str) -> dict[str, Any]:
+    normalized_symbol = str(symbol).zfill(6)
+    return {
+        "symbol": normalized_symbol,
+        "exists": False,
+        "candidates": [],
+        "evidence": [],
     }
 
 
@@ -65,10 +88,23 @@ def _data_availability(
     dragon_tiger: pd.DataFrame,
     strategy_detail: dict[str, Any],
     sector_position: dict[str, Any],
+    freshness: dict[str, Any] | None,
+    symbol: str,
 ) -> dict[str, Any]:
-    price_history_available = not _has_exclude_reason(excluded, "no price data")
+    price_freshness = _price_freshness(freshness, symbol)
+    price_history_available = price_freshness["state"] != "MISSING" and not _has_exclude_reason(excluded, "no price data")
     missing_notes: list[str] = []
-    if not price_history_available:
+    if price_freshness["state"] == "MISSING":
+        missing_notes.append("价格历史缺失，无法计算 MA、动量、回撤。")
+    elif price_freshness["state"] == "PARTIAL":
+        missing_notes.append(
+            f"价格历史部分覆盖：{price_freshness['coverage_days']} 日；{price_freshness['reason']}。"
+        )
+    elif price_freshness["state"] == "STALE":
+        missing_notes.append(f"价格历史已过期：{price_freshness['reason']}。")
+    elif price_freshness["state"] == "REFRESH_FAILED":
+        missing_notes.append(f"价格刷新失败，已保留旧缓存：{price_freshness['reason']}。")
+    elif not price_history_available:
         missing_notes.append("价格历史缺失，无法计算 MA、动量、回撤。")
     if limit_up_events.empty:
         missing_notes.append("涨停池没有该股事件，无法复核板位、炸板和封单。")
@@ -80,7 +116,31 @@ def _data_availability(
         "strategy_candidate_count": int(len(strategy_detail.get("candidates", []))),
         "review_record_count": int(len(stock_reviews)),
         "dragon_tiger_count": int(len(dragon_tiger)),
+        "price_freshness": price_freshness,
         "missing_notes": missing_notes,
+    }
+
+
+def _price_freshness(freshness: dict[str, Any] | None, symbol: str) -> dict[str, Any]:
+    required = {
+        "symbol",
+        "latest_date",
+        "coverage_days",
+        "source",
+        "state",
+        "reason",
+        "refresh_attempted_at",
+    }
+    if isinstance(freshness, dict) and required.issubset(freshness):
+        return {key: freshness[key] for key in required}
+    return {
+        "symbol": str(symbol).zfill(6),
+        "latest_date": "",
+        "coverage_days": 0,
+        "source": "",
+        "state": "MISSING",
+        "reason": "price freshness artifact unavailable",
+        "refresh_attempted_at": "",
     }
 
 
@@ -189,7 +249,7 @@ def _review_brief(
         )
     quality_text = "，但存在数据质量缺口" if not data_quality.get("ok", True) else ""
     headline = (
-        f"{name} 属于 {industry}，最新涨停为 {event_text}、{break_text}{event_detail_text}"
+        f"{name}属于{industry}，最新涨停为 {event_text}、{break_text}{event_detail_text}"
         f"{quality_text}，应先做复核而非直接下结论。"
     )
 

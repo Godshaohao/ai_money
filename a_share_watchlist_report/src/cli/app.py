@@ -3,9 +3,9 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-from backend.db.schema import initialize_database
-from backend.repositories.sqlite_repo import StrategyRepository
 from src.cli.json_contract import build_cli_response, emit_cli_response
+from src.storage.schema import initialize_database
+from src.storage.sqlite_repo import StrategyRepository
 
 
 def main(argv: Sequence[str] | None = None) -> int:

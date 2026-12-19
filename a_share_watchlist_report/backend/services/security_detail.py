@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from backend.repositories.sqlite_repo import ReportTableRepository
+from src.storage.sqlite_repo import ReportTableRepository
 
 
 DETAIL_TABLES = [

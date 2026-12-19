@@ -169,7 +169,7 @@ def _reason(change_pct: float, streak_count: int, break_count: int, amount: floa
 
 
 def _number(value: object) -> float:
-    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    number = pd.to_numeric(value, errors="coerce")
     if pd.isna(number):
         return 0.0
     return float(number)
@@ -324,7 +324,7 @@ def _is_st_name(name: str) -> bool:
 
 def _has_limit_up_pool_data_gap(row: dict) -> bool:
     for field in LIMIT_UP_REQUIRED_FIELDS:
-        value = pd.to_numeric(pd.Series([row.get(field)]), errors="coerce").iloc[0]
+        value = pd.to_numeric(row.get(field), errors="coerce")
         if pd.isna(value):
             return True
     return False

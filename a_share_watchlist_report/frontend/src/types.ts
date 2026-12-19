@@ -7,6 +7,15 @@ export type ReportSummary = {
   artifacts: Record<string, string>;
 };
 
+export type AppStatus = {
+  ok: boolean;
+  mode: string;
+  health: string;
+  root: string;
+  output_dir: string;
+  db_path: string;
+};
+
 export type ReportRun = {
   id: number;
   status: string;
@@ -104,6 +113,11 @@ export type SectorLeader = {
   name: string;
 };
 
+export type SectorDiagnostic = {
+  label: string;
+  value: string;
+};
+
 export type SectorCard = {
   trade_date: string;
   industry: string;
@@ -118,6 +132,9 @@ export type SectorCard = {
   leader_names: string[];
   leaders: SectorLeader[];
   echelon_summary: string;
+  diagnostic_summary: string;
+  diagnostics: SectorDiagnostic[];
+  leader_count: number;
   risk_flags: string[];
 };
 
@@ -135,12 +152,23 @@ export type SectorWorkbench = {
 
 export type StockDataAvailability = {
   price_history_available: boolean;
+  price_freshness: PriceFreshness;
   limit_up_event_count: number;
   sector_event_count: number;
   strategy_candidate_count: number;
   review_record_count: number;
   dragon_tiger_count: number;
   missing_notes: string[];
+};
+
+export type PriceFreshness = {
+  symbol: string;
+  latest_date: string;
+  coverage_days: number;
+  source: string;
+  state: "FRESH" | "STALE" | "PARTIAL" | "MISSING" | "REFRESH_FAILED";
+  reason: string;
+  refresh_attempted_at: string;
 };
 
 export type StockEventTimelineItem = {
@@ -180,6 +208,21 @@ export type StockSectorPosition = {
   stock_is_leader: boolean;
 };
 
+export type StockPositionEvidence = {
+  label: string;
+  value: string;
+  note: string;
+};
+
+export type StockPositionNarrative = {
+  category: string;
+  label: string;
+  verdict: string;
+  summary: string;
+  evidence_items: StockPositionEvidence[];
+  risk_notes: string[];
+};
+
 export type StockAnalysis = {
   identity: {
     symbol: string;
@@ -198,12 +241,14 @@ export type StockAnalysis = {
     flags: string[];
   };
   data_availability: StockDataAvailability;
+  stock_position_narrative: StockPositionNarrative;
   event_timeline: StockEventTimelineItem[];
   sector_position: StockSectorPosition;
   limit_up_events: Record<string, string | number | boolean | null>[];
   limit_up_reviews: Record<string, string | number | boolean | null>[];
   sector_echelon: Record<string, string | number | boolean | null>[];
   strategy: StrategyDetail;
+  playbook_results: StrategyPlaybookResult[];
   dragon_tiger: Record<string, string | number | boolean | null>[];
   review_checklist: string[];
   safety: {
@@ -214,4 +259,76 @@ export type StockAnalysis = {
 
 export type StockAnalysisResponse = {
   analysis: StockAnalysis;
+};
+
+export type ResearchQualityIssue = {
+  code?: string;
+  name?: string;
+  message: string;
+};
+
+export type StockResearch = {
+  symbol: string;
+  exists: boolean;
+  markdown: string;
+  context: Record<string, unknown>;
+  quality: {
+    ok: boolean;
+    errors: ResearchQualityIssue[];
+    warnings: ResearchQualityIssue[];
+  };
+  artifacts: {
+    markdown: string;
+    context: string;
+    quality: string;
+  };
+  updated_at: string;
+};
+
+export type StrategyPlaybookResult = {
+  id: string;
+  name: string;
+  label: string;
+  verdict: string;
+  evidence: string[];
+  risk_flags: string[];
+};
+
+export type StockChartPoint = {
+  date: string;
+  open?: number | null;
+  high?: number | null;
+  low?: number | null;
+  close: number | null;
+  ma5: number | null;
+  ma20: number | null;
+  amount: number | null;
+  volume?: number | null;
+};
+
+export type StockChartEvent = {
+  trade_date: string;
+  streak_count: number;
+  break_count: number;
+  close: number | null;
+  amount: number | null;
+};
+
+export type StockChart = {
+  symbol: string;
+  points: StockChartPoint[];
+  events: StockChartEvent[];
+  summary: {
+    point_count: number;
+    latest_date: string;
+    latest_close: number | null;
+    latest_amount: number | null;
+  };
+  quality: {
+    price_shape: "close_amount" | "ohlc_amount";
+    can_render_candlestick: boolean;
+    notes: string[];
+  };
+  freshness: PriceFreshness;
+  errors: string[];
 };

@@ -3,7 +3,7 @@ from pathlib import Path
 import pandas as pd
 from pandas.errors import EmptyDataError, ParserError
 
-from backend.repositories.sqlite_repo import ReportTableRepository
+from src.storage.sqlite_repo import ReportTableRepository
 
 
 def write_report_tables_to_sqlite(

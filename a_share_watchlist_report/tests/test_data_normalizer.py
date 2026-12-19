@@ -50,9 +50,35 @@ def test_normalize_stock_hist_frame_allows_missing_optional_volume() -> None:
     assert pd.isna(normalized.loc[0, "volume"])
 
 
+def test_normalize_stock_hist_frame_converts_tencent_volume_to_turnover_amount() -> None:
+    raw = pd.DataFrame(
+        [
+            {
+                "date": "2026-07-10",
+                "open": 27.80,
+                "close": 30.88,
+                "high": 30.88,
+                "low": 27.31,
+                "amount": 715335,
+            }
+        ]
+    )
+
+    normalized = normalize_stock_hist_frame(
+        raw,
+        "603538",
+        "美诺华",
+        "化学制药",
+        source="akshare_tencent",
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+
+    assert normalized.loc[0, "volume"] == 715335
+    assert normalized.loc[0, "amount"] == 715335 * 30.88 * 100
+
+
 def test_normalize_stock_hist_frame_fails_closed_on_missing_required_column() -> None:
     raw = _raw_hist_frame().drop(columns=["成交额"])
 
     with pytest.raises(ValueError, match="missing columns: 成交额"):
         normalize_stock_hist_frame(raw, "600519")
-

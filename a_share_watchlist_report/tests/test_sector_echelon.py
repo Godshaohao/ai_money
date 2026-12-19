@@ -51,3 +51,9 @@ def test_build_sector_echelons_summarizes_board_layers_and_leaders() -> None:
     assert pharma["leader_names"] == "恒瑞医药,美诺华"
     assert "首板 1" in pharma["echelon_summary"]
     assert "二板 1" in pharma["echelon_summary"]
+    assert pharma["height_label"] == "二板试高度"
+    assert pharma["breadth_label"] == "小梯队"
+    assert pharma["break_label"] == "分歧偏高"
+    assert pharma["ladder_gap_label"] == "梯队连续"
+    assert pharma["leader_count"] == 2
+    assert pharma["diagnostic_summary"] == "高度：二板试高度；宽度：小梯队；断层：梯队连续；炸板：分歧偏高"

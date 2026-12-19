@@ -2,8 +2,8 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request
 
-from backend.repositories.sqlite_repo import ReportRunRepository
 from backend.services.artifacts import build_report_summary
+from src.storage.sqlite_repo import ReportRunRepository
 
 
 router = APIRouter(prefix="/api/report")
@@ -22,7 +22,7 @@ async def report_runs(request: Request) -> dict[str, list[dict]]:
 
 
 @router.post("/run")
-async def run_report_job(request: Request) -> dict:
+async def run_report_job(request: Request, mode: str = "cache") -> dict:
     if not request.app.state.run_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="report run already in progress")
 
@@ -33,7 +33,11 @@ async def run_report_job(request: Request) -> dict:
         run_id = repo.create_run(status="RUNNING", started_at=started_at)
 
         try:
-            exit_code = int(request.app.state.runner())
+            cache_only = mode.strip().lower() in {"cache", "fast", "cache_only"}
+            try:
+                exit_code = int(request.app.state.runner(cache_only=cache_only))
+            except TypeError:
+                exit_code = int(request.app.state.runner())
         except Exception as exc:
             status = "FAILED"
             message = str(exc)

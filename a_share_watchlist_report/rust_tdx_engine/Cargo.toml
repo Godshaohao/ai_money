@@ -1,0 +1,19 @@
+[package]
+name = "tdx_ingest"
+version = "0.1.0"
+edition = "2021"
+description = "High-speed parallel Tongdaxin (.day) binary parser and ZSTD Parquet writer"
+
+[dependencies]
+arrow-array = "54"
+arrow-schema = "54"
+clap = { version = "4", features = ["derive"] }
+parquet = { version = "54", default-features = false, features = ["arrow", "zstd"] }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

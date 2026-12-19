@@ -5,9 +5,9 @@ from typing import Sequence
 
 import pandas as pd
 
-from backend.db.schema import initialize_database
-from backend.repositories.sqlite_repo import CliAuditRepository, StrategyRepository
 from src.cli.json_contract import build_cli_response, emit_cli_response
+from src.storage.schema import initialize_database
+from src.storage.sqlite_repo import CliAuditRepository, StrategyRepository
 from src.strategy_review import build_strategy_records
 
 

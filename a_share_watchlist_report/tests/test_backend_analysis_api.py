@@ -47,7 +47,9 @@ def _call_json(app: FastAPI, method: str, path: str) -> tuple[int, dict]:
 
 def _seed_analysis_fixture(root: Path, db_path: Path) -> None:
     output_dir = root / "output"
+    data_dir = root / "data"
     output_dir.mkdir()
+    data_dir.mkdir()
     pd.DataFrame(
         [
             {
@@ -122,6 +124,15 @@ def _seed_analysis_fixture(root: Path, db_path: Path) -> None:
     pd.DataFrame(columns=["symbol", "name", "trade_date", "net_buy_amount"]).to_csv(
         output_dir / "dragon_tiger.csv", index=False
     )
+    pd.DataFrame(
+        [
+            {"date": "2026-07-06", "symbol": "603538", "close": 29.59, "amount": 2_128_704_600},
+            {"date": "2026-07-07", "symbol": "603538", "close": 31.10, "amount": 2_487_533_500},
+            {"date": "2026-07-08", "symbol": "603538", "close": 27.98, "amount": 1_504_697_248},
+            {"date": "2026-07-09", "symbol": "603538", "close": 28.07, "amount": 2_213_647_919},
+            {"date": "2026-07-10", "symbol": "603538", "close": 30.88, "amount": 2_208_954_480},
+        ]
+    ).to_parquet(data_dir / "prices.parquet", index=False)
 
     initialize_database(db_path)
     repo = StrategyRepository(db_path)
@@ -159,6 +170,13 @@ def test_analysis_api_returns_sector_workbench_and_stock_review(tmp_path: Path) 
     assert sectors["cards"][0]["industry"] == "化学制药"
     assert sectors["cards"][0]["leader_symbols"] == ["600276", "603538"]
     assert "炸板 1" in sectors["cards"][0]["risk_flags"]
+    assert sectors["cards"][0]["diagnostic_summary"] == "高度：二板试高度；宽度：小梯队；断层：梯队连续；炸板：分歧偏高"
+    assert sectors["cards"][0]["diagnostics"] == [
+        {"label": "高度", "value": "二板试高度"},
+        {"label": "宽度", "value": "小梯队"},
+        {"label": "断层", "value": "梯队连续"},
+        {"label": "炸板", "value": "分歧偏高"},
+    ]
 
     status_code, detail = _call_json(app, "GET", "/api/analysis/stocks/603538")
 
@@ -167,6 +185,83 @@ def test_analysis_api_returns_sector_workbench_and_stock_review(tmp_path: Path) 
     assert detail["analysis"]["sector_echelon"][0]["industry"] == "化学制药"
     assert detail["analysis"]["review_brief"]["review_state"] == "风险优先复核"
     assert any("复核" in item for item in detail["analysis"]["review_checklist"])
+    assert detail["analysis"]["playbook_results"][0]["id"] == "theme_leader"
+
+    status_code, chart = _call_json(app, "GET", "/api/analysis/stocks/603538/chart")
+
+    assert status_code == 200
+    assert chart["symbol"] == "603538"
+    assert chart["points"][-1]["date"] == "2026-07-10"
+    assert chart["points"][-1]["close"] == 30.88
+    assert chart["points"][-1]["ma5"] is not None
+    assert chart["events"][0]["trade_date"] == "2026-07-10"
+    assert chart["summary"]["point_count"] == 5
+    assert chart["summary"]["latest_date"] == "2026-07-10"
+    assert chart["summary"]["latest_close"] == 30.88
+    assert chart["quality"]["price_shape"] == "close_amount"
+    assert chart["quality"]["can_render_candlestick"] is False
+    assert "当前价格数据：收盘价 + 成交额" in chart["quality"]["notes"]
+    assert "真实 K 线待 OHLC 数据补齐后启用" in chart["quality"]["notes"]
+
+
+def test_stock_chart_api_enables_candlestick_when_ohlc_price_cache_exists(tmp_path: Path) -> None:
+    db_path = tmp_path / "data" / "workbench.sqlite"
+    _seed_analysis_fixture(tmp_path, db_path)
+    pd.DataFrame(
+        [
+            {
+                "date": "2026-07-10",
+                "symbol": "603538",
+                "open": 27.80,
+                "high": 30.88,
+                "low": 27.31,
+                "close": 30.88,
+                "amount": 2_208_954_480,
+                "volume": 71_533_500,
+            }
+        ]
+    ).to_parquet(tmp_path / "data" / "prices.parquet", index=False)
+    app = create_app(root=tmp_path, db_path=db_path)
+
+    status_code, chart = _call_json(app, "GET", "/api/analysis/stocks/603538/chart")
+
+    assert status_code == 200
+    assert chart["quality"]["price_shape"] == "ohlc_amount"
+    assert chart["quality"]["can_render_candlestick"] is True
+    assert chart["points"][0]["open"] == 27.80
+    assert chart["points"][0]["high"] == 30.88
+    assert chart["points"][0]["low"] == 27.31
+    assert chart["points"][0]["volume"] == 71_533_500
+
+
+def test_stock_chart_and_analysis_return_the_same_price_freshness(tmp_path: Path) -> None:
+    db_path = tmp_path / "data" / "workbench.sqlite"
+    _seed_analysis_fixture(tmp_path, db_path)
+    freshness = {
+        "symbol": "603538",
+        "latest_date": "2026-07-10",
+        "coverage_days": 5,
+        "source": "akshare",
+        "state": "PARTIAL",
+        "reason": "5 daily bars; requires 250",
+        "refresh_attempted_at": "2026-07-11T09:30:00+08:00",
+    }
+    report_path = tmp_path / "data" / "reports" / "data_coverage_report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps({"symbols": {"603538": freshness}}, ensure_ascii=False), encoding="utf-8")
+    app = create_app(root=tmp_path, db_path=db_path)
+
+    status_code, chart = _call_json(app, "GET", "/api/analysis/stocks/603538/chart")
+    assert status_code == 200
+    assert chart["freshness"] == freshness
+
+    status_code, detail = _call_json(app, "GET", "/api/analysis/stocks/603538")
+    assert status_code == 200
+    assert detail["analysis"]["data_availability"]["price_freshness"] == freshness
+    assert any(
+        "价格历史部分覆盖：5 日" in note
+        for note in detail["analysis"]["data_availability"]["missing_notes"]
+    )
 
 
 def test_analysis_stock_review_uses_cache_until_inputs_change(tmp_path: Path, monkeypatch) -> None:
@@ -175,7 +270,12 @@ def test_analysis_stock_review_uses_cache_until_inputs_change(tmp_path: Path, mo
     cache = analysis_service.AnalysisCache()
     calls = {"count": 0}
 
-    def fake_build_stock_analysis(symbol: str, output_dir: Path, db_path: Path) -> dict:
+    def fake_build_stock_analysis(
+        symbol: str,
+        output_dir: Path,
+        strategy_detail: dict | None = None,
+        chart: dict | None = None,
+    ) -> dict:
         calls["count"] += 1
         return {
             "identity": {"symbol": symbol, "name": "缓存样本", "industry": "化学制药"},

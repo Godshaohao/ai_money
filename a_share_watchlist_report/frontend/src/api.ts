@@ -1,22 +1,38 @@
 import type {
+  AppStatus,
   ReportRun,
   ReportSummary,
   ReportTable,
   SecurityDetail,
   SectorWorkbench,
+  StockChart,
   StockAnalysisResponse,
+  StockResearch,
   StrategyCandidates,
   StrategyDetail,
   StrategyRun,
   TableQuery
 } from "./types";
 
+export function apiBaseUrl(): string {
+  return import.meta.env.VITE_API_BASE_URL || "";
+}
+
+export function apiPath(path: string): string {
+  const base = apiBaseUrl();
+  return base ? `${base}${path}` : path;
+}
+
 async function getJson<T>(url: string): Promise<T> {
-  const response = await fetch(url);
+  const response = await fetch(apiPath(url));
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);
   }
   return response.json() as Promise<T>;
+}
+
+export function fetchAppStatus(): Promise<AppStatus> {
+  return getJson<AppStatus>("/api/app/status");
 }
 
 export function fetchSummary(): Promise<ReportSummary> {
@@ -70,8 +86,16 @@ export function fetchStockAnalysis(symbol: string): Promise<StockAnalysisRespons
   return getJson<StockAnalysisResponse>(`/api/analysis/stocks/${symbol}`);
 }
 
-export async function refreshReport(): Promise<{ status: string; summary: ReportSummary }> {
-  const response = await fetch("/api/report/run", { method: "POST" });
+export function fetchStockChart(symbol: string): Promise<StockChart> {
+  return getJson<StockChart>(`/api/analysis/stocks/${symbol}/chart`);
+}
+
+export function fetchStockResearch(symbol: string): Promise<StockResearch> {
+  return getJson<StockResearch>(`/api/research/stocks/${symbol}`);
+}
+
+export async function refreshReport(mode: "cache" | "live" = "cache"): Promise<{ status: string; summary: ReportSummary }> {
+  const response = await fetch(apiPath(`/api/report/run?mode=${mode}`), { method: "POST" });
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);
   }

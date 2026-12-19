@@ -1,4 +1,5 @@
 PRICE_COLUMNS = ["date", "symbol", "close", "amount"]
+PRICE_CACHE_COLUMNS = ["date", "symbol", "open", "high", "low", "close", "amount", "volume"]
 INDEX_PRICE_COLUMNS = ["date", "index_name", "index_code", "close"]
 UNIVERSE_COLUMNS = ["symbol", "name", "industry"]
 HOLDING_COLUMNS = ["symbol", "shares", "cost_basis"]
@@ -25,4 +26,6 @@ DATA_COVERAGE_KEYS = [
     "missing_symbols",
     "stale_symbols",
     "failed_symbols",
+    "summary",
+    "symbols",
 ]

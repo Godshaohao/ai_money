@@ -121,7 +121,12 @@ def run_data_quality_checks(
     return DataQualityResult(ok=not errors, errors=errors, warnings=warnings, excluded=excluded)
 
 
-def write_data_quality_status(result: DataQualityResult, output_path: str | Path) -> None:
+def write_data_quality_status(
+    result: DataQualityResult,
+    output_path: str | Path,
+    *,
+    price_freshness: dict | None = None,
+) -> None:
     """Write output/data_quality_status.json."""
     status = {
         "ok": result.ok,
@@ -129,6 +134,8 @@ def write_data_quality_status(result: DataQualityResult, output_path: str | Path
         "warnings": result.warnings,
         "excluded_count": int(len(result.excluded)),
     }
+    if price_freshness is not None:
+        status["price_freshness"] = price_freshness
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")

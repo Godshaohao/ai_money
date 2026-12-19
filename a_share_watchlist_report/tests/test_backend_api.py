@@ -18,6 +18,9 @@ def _write_outputs(output_dir: Path) -> None:
     pd.DataFrame(columns=["symbol"]).to_csv(output_dir / "holding_risk.csv", index=False)
     pd.DataFrame(columns=["symbol"]).to_csv(output_dir / "portfolio_review.csv", index=False)
     pd.DataFrame([{"status": "NEUTRAL"}]).to_csv(output_dir / "market_regime.csv", index=False)
+    pd.DataFrame(columns=["symbol"]).to_csv(output_dir / "dragon_tiger.csv", index=False)
+    pd.DataFrame([{"symbol": "600519"}]).to_csv(output_dir / "limit_up_pool.csv", index=False)
+    pd.DataFrame([{"symbol": "600519"}]).to_csv(output_dir / "limit_up_strategy_review.csv", index=False)
     pd.DataFrame([{"check_name": "数据质量", "status": "PASS"}]).to_csv(
         output_dir / "operations_check.csv", index=False
     )

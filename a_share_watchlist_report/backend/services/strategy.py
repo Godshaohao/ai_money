@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from backend.repositories.sqlite_repo import StrategyRepository
+from src.storage.sqlite_repo import StrategyRepository
 
 
 def list_strategy_runs(db_path: Path, limit: int = 20) -> dict:

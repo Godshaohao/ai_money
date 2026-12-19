@@ -5,7 +5,9 @@ import pandas as pd
 from pandas.errors import EmptyDataError, ParserError
 
 from src.sector_echelon import SECTOR_ECHELON_COLUMNS, build_sector_echelons
-from src.stock_analysis import build_stock_analysis
+from src.storage.sqlite_repo import StrategyRepository
+from src.stock_analysis import build_stock_analysis, empty_strategy_detail
+from src.stock_chart import build_stock_chart
 
 
 class AnalysisCache:
@@ -13,6 +15,7 @@ class AnalysisCache:
         self.sector_key: tuple[Any, ...] | None = None
         self.sector_value: dict[str, Any] | None = None
         self.stock_values: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.chart_values: dict[tuple[Any, ...], dict[str, Any]] = {}
 
 
 def build_sector_workbench(output_dir: Path, cache: AnalysisCache | None = None) -> dict[str, Any]:
@@ -66,6 +69,8 @@ def build_stock_review(output_dir: Path, db_path: Path, symbol: str, cache: Anal
     cache_key = (
         "stock",
         normalized_symbol,
+        _file_stamp(output_path.parent / "data" / "prices.parquet"),
+        _file_stamp(output_path.parent / "data" / "reports" / "data_coverage_report.json"),
         _file_stamp(output_path / "limit_up_pool.csv"),
         _file_stamp(output_path / "limit_up_strategy_review.csv"),
         _file_stamp(output_path / "excluded_stocks.csv"),
@@ -75,10 +80,39 @@ def build_stock_review(output_dir: Path, db_path: Path, symbol: str, cache: Anal
     if cache is not None and cache_key in cache.stock_values:
         return cache.stock_values[cache_key]
 
-    result = {"analysis": build_stock_analysis(normalized_symbol, output_dir=output_path, db_path=database_path)}
+    result = {
+        "analysis": build_stock_analysis(
+            normalized_symbol,
+            output_dir=output_path,
+            strategy_detail=_strategy_detail(database_path, normalized_symbol),
+            chart=_stock_chart(output_path.parent, output_path, normalized_symbol, cache),
+        )
+    }
     if cache is not None:
         cache.stock_values[cache_key] = result
     return result
+
+
+def _strategy_detail(db_path: Path, symbol: str) -> dict[str, Any]:
+    if not Path(db_path).exists():
+        return empty_strategy_detail(symbol)
+    return StrategyRepository(Path(db_path)).inspect_symbol(symbol)
+
+
+def _stock_chart(root: Path, output_dir: Path, symbol: str, cache: AnalysisCache | None = None) -> dict[str, Any]:
+    cache_key = (
+        "stock_chart",
+        symbol,
+        _file_stamp(Path(root) / "data" / "prices.parquet"),
+        _file_stamp(Path(root) / "data" / "reports" / "data_coverage_report.json"),
+        _file_stamp(Path(output_dir) / "limit_up_pool.csv"),
+    )
+    if cache is not None and cache_key in cache.chart_values:
+        return cache.chart_values[cache_key]
+    chart = build_stock_chart(root, output_dir, symbol)
+    if cache is not None:
+        cache.chart_values[cache_key] = chart
+    return chart
 
 
 def _read_limit_up_pool(output_dir: Path) -> pd.DataFrame:
@@ -106,6 +140,13 @@ def _sector_card(row: dict[str, Any]) -> dict[str, Any]:
     if high_board_count == 0:
         risk_flags.append("无高标")
 
+    diagnostics = [
+        {"label": "高度", "value": str(row.get("height_label") or "")},
+        {"label": "宽度", "value": str(row.get("breadth_label") or "")},
+        {"label": "断层", "value": str(row.get("ladder_gap_label") or "")},
+        {"label": "炸板", "value": str(row.get("break_label") or "")},
+    ]
+
     return {
         "trade_date": str(row.get("trade_date") or ""),
         "industry": str(row.get("industry") or "未分类"),
@@ -120,6 +161,9 @@ def _sector_card(row: dict[str, Any]) -> dict[str, Any]:
         "leader_names": leader_names,
         "leaders": leaders,
         "echelon_summary": str(row.get("echelon_summary") or ""),
+        "diagnostic_summary": str(row.get("diagnostic_summary") or ""),
+        "diagnostics": diagnostics,
+        "leader_count": int(row.get("leader_count") or len(leaders)),
         "risk_flags": risk_flags,
     }
 

@@ -15,6 +15,9 @@ def test_build_report_summary_reads_existing_outputs(tmp_path: Path) -> None:
     pd.DataFrame([{"symbol": "600519"}]).to_csv(output_dir / "holding_risk.csv", index=False)
     pd.DataFrame([{"symbol": "600519"}]).to_csv(output_dir / "portfolio_review.csv", index=False)
     pd.DataFrame([{"status": "POSITIVE"}]).to_csv(output_dir / "market_regime.csv", index=False)
+    pd.DataFrame([{"symbol": "600519"}]).to_csv(output_dir / "dragon_tiger.csv", index=False)
+    pd.DataFrame([{"symbol": "600519"}]).to_csv(output_dir / "limit_up_pool.csv", index=False)
+    pd.DataFrame([{"symbol": "600519"}]).to_csv(output_dir / "limit_up_strategy_review.csv", index=False)
     pd.DataFrame([{"check_name": "数据质量", "status": "PASS"}]).to_csv(
         output_dir / "operations_check.csv", index=False
     )
@@ -43,6 +46,9 @@ def test_build_report_summary_reads_existing_outputs(tmp_path: Path) -> None:
     assert summary["row_counts"]["holding_risk"] == 1
     assert summary["row_counts"]["portfolio_review"] == 1
     assert summary["row_counts"]["market_regime"] == 1
+    assert summary["row_counts"]["dragon_tiger"] == 1
+    assert summary["row_counts"]["limit_up_pool"] == 1
+    assert summary["row_counts"]["limit_up_strategy_review"] == 1
     assert summary["row_counts"]["operations_check"] == 1
     assert summary["row_counts"]["artifact_catalog"] == 1
     assert summary["run_metrics"]["status"] == "OK"
@@ -66,6 +72,9 @@ def test_build_report_summary_reports_malformed_data_quality_json(tmp_path: Path
     pd.DataFrame(columns=["symbol"]).to_csv(output_dir / "holding_risk.csv", index=False)
     pd.DataFrame(columns=["symbol"]).to_csv(output_dir / "portfolio_review.csv", index=False)
     pd.DataFrame(columns=["status"]).to_csv(output_dir / "market_regime.csv", index=False)
+    pd.DataFrame(columns=["symbol"]).to_csv(output_dir / "dragon_tiger.csv", index=False)
+    pd.DataFrame(columns=["symbol"]).to_csv(output_dir / "limit_up_pool.csv", index=False)
+    pd.DataFrame(columns=["symbol"]).to_csv(output_dir / "limit_up_strategy_review.csv", index=False)
     pd.DataFrame(columns=["check_name", "status"]).to_csv(output_dir / "operations_check.csv", index=False)
     pd.DataFrame(columns=["artifact_name", "filename"]).to_csv(output_dir / "artifact_catalog.csv", index=False)
     (output_dir / "run_manifest.json").write_text("{}", encoding="utf-8")

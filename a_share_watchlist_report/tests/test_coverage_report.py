@@ -52,6 +52,42 @@ def test_build_data_coverage_report_ignores_malformed_dates_and_extra_symbols() 
     assert report["stale_symbols"] == []
 
 
+def test_build_data_coverage_report_includes_per_symbol_freshness() -> None:
+    report = build_data_coverage_report(
+        _universe(),
+        pd.DataFrame(
+            {
+                "symbol": ["600519", "300750"],
+                "date": ["2026-07-20", "2026-07-10"],
+                "source": ["akshare", "akshare_tencent"],
+            }
+        ),
+        refresh_attempts=[
+            {
+                "symbol": "000001",
+                "state": "REFRESH_FAILED",
+                "reason": "ConnectionError: timeout",
+                "attempted_at": "2026-07-21T09:30:00+08:00",
+            }
+        ],
+        event_dates={"300750": "2026-07-20"},
+        min_history_days=2,
+    )
+
+    assert report["symbols"]["600519"]["state"] == "PARTIAL"
+    assert report["symbols"]["300750"]["state"] == "STALE"
+    assert report["symbols"]["000001"] == {
+        "symbol": "000001",
+        "latest_date": "",
+        "coverage_days": 0,
+        "source": "",
+        "state": "REFRESH_FAILED",
+        "reason": "ConnectionError: timeout",
+        "refresh_attempted_at": "2026-07-21T09:30:00+08:00",
+    }
+    assert report["summary"]["refresh_failed_count"] == 1
+
+
 def test_write_data_coverage_report_preserves_key_order(tmp_path: Path) -> None:
     report = build_data_coverage_report(_universe(), pd.DataFrame(columns=["symbol", "date"]))
     path = tmp_path / "data_coverage_report.json"
@@ -60,4 +96,3 @@ def test_write_data_coverage_report_preserves_key_order(tmp_path: Path) -> None:
 
     loaded = json.loads(path.read_text(encoding="utf-8"))
     assert list(loaded.keys()) == DATA_COVERAGE_KEYS
-

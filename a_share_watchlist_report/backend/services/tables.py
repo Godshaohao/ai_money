@@ -4,7 +4,7 @@ from typing import Any
 import pandas as pd
 from pandas.errors import EmptyDataError, ParserError
 
-from backend.repositories.sqlite_repo import ReportTableRepository
+from src.storage.sqlite_repo import ReportTableRepository
 
 
 REPORT_TABLES = {

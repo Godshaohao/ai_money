@@ -2,10 +2,11 @@ import argparse
 from pathlib import Path
 from typing import Sequence
 
-from backend.db.schema import initialize_database
-from backend.repositories.sqlite_repo import CliAuditRepository
 from src.cli.json_contract import build_cli_response, emit_cli_response
+from src.storage.schema import initialize_database
+from src.storage.sqlite_repo import CliAuditRepository, StrategyRepository
 from src.stock_analysis import build_stock_analysis
+from src.stock_chart import build_stock_chart
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -21,7 +22,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "stock":
         db_path = Path(args.db)
         initialize_database(db_path)
-        analysis = build_stock_analysis(args.symbol, output_dir=Path(args.output_dir), db_path=db_path)
+        analysis = build_stock_analysis(
+            args.symbol,
+            output_dir=Path(args.output_dir),
+            strategy_detail=StrategyRepository(db_path).inspect_symbol(args.symbol),
+            chart=build_stock_chart(Path(args.output_dir).parent, Path(args.output_dir), args.symbol),
+        )
         response = build_cli_response(
             command="analysis.stock",
             ok=True,
