@@ -6,6 +6,7 @@ import {
   Cpu,
   Database,
   Flame,
+  HelpCircle,
   Layers,
   Play,
   Radio,
@@ -18,16 +19,19 @@ import {
 import {
   fetchIntraday,
   fetchLossEffect,
+  fetchMarketAnalog,
   fetchMarketBoards,
   fetchMarketHealth,
   fetchMarketLeaders,
   fetchMarketOverview,
   fetchMarketScan,
   fetchMarketStock,
+  fetchMarketStructure,
   fetchSyncStatus,
   runMarketBacktest,
   runMarketBacktestCompare,
   startMarketSync,
+  type AnalogForecastResponse,
   type BacktestCompareResponse,
   type BacktestResponse,
   type BoardsResponse,
@@ -39,13 +43,20 @@ import {
   type OverviewPoint,
   type ScanResponse,
   type StockDetailResponse,
+  type Structure5mResponse,
   type SyncStatusResponse
 } from "../marketApi";
+import { AnalogForecastPanel } from "./AnalogForecastPanel";
+import { DragonLifecyclePanel } from "./DragonLifecyclePanel";
+import { HelpGlossaryPanel } from "./HelpGlossaryPanel";
 import { IntradayChart } from "./IntradayChart";
 import { LiveRadarTab } from "./LiveRadarTab";
+import { RiskSignalsPanel } from "./RiskSignalsPanel";
+import { SectorLinkagePanel } from "./SectorLinkagePanel";
 import { StockKlinePro } from "./StockKlinePro";
+import { StockStructure5m } from "./StockStructure5m";
 
-type TabKey = "overview" | "radar" | "boards" | "leaders" | "scan" | "backtest";
+type TabKey = "overview" | "radar" | "risk" | "boards" | "leaders" | "scan" | "backtest" | "help";
 
 function fmtDate(d: number | null | undefined): string {
   if (!d) return "—";
@@ -195,6 +206,7 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
   const [btCompare, setBtCompare] = useState<BacktestCompareResponse | null>(null);
   const [btCompareBusy, setBtCompareBusy] = useState(false);
   const [btSortKey, setBtSortKey] = useState<"oos_mean" | "overall_pf" | "overall_win" | "overall_mean">("oos_mean");
+  const [btCatFilter, setBtCatFilter] = useState<"ALL" | "超短战法" | "CLASSIC">("ALL");
 
   const [dateInput, setDateInput] = useState("latest");
   const [boardType, setBoardType] = useState("industry");
@@ -214,9 +226,16 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
   const [stockSearch, setStockSearch] = useState("");
   const [stockDetail, setStockDetail] = useState<StockDetailResponse | null>(null);
   const [stockDays, setStockDays] = useState(120);
-  const [stockChartMode, setStockChartMode] = useState<"intraday" | "kline">("intraday");
+  const [stockChartMode, setStockChartMode] = useState<"intraday" | "structure5m" | "kline">("intraday");
   const [stockIntraday, setStockIntraday] = useState<IntradayResponse | null>(null);
   const [stockIntradayErr, setStockIntradayErr] = useState("");
+  const [stockStructure, setStockStructure] = useState<Structure5mResponse | null>(null);
+  const [stockStructureErr, setStockStructureErr] = useState("");
+  const [structPeriod, setStructPeriod] = useState<"m5" | "m15" | "m30" | "m60">("m5");
+  const [structCount, setStructCount] = useState<number>(320);
+  const [stockAnalog, setStockAnalog] = useState<AnalogForecastResponse | null>(null);
+  const [stockAnalogLoading, setStockAnalogLoading] = useState(false);
+  const [stockAnalogErr, setStockAnalogErr] = useState("");
   const [stockLoading, setStockLoading] = useState(false);
 
   const [indexCode, setIndexCode] = useState("sh000001");
@@ -304,14 +323,15 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
     }
   }, [btStrategy, btStart, btHold, btMaxLoss]);
 
-  const handleRunCompare = useCallback(async () => {
+  const handleRunCompare = useCallback(async (overrideHold?: number) => {
     setBtCompareBusy(true);
     setError("");
     try {
       const maxL = btMaxLoss.trim() === "" ? null : Number(btMaxLoss);
+      const effHold = overrideHold ?? (Math.max(1, Number(btHold) || 3));
       const res = await runMarketBacktestCompare({
         start: Number(btStart) || 20200101,
-        holdDays: Math.max(1, Number(btHold) || 3),
+        holdDays: effHold,
         oosSplit: 20240101,
         maxLossEffect: maxL
       });
@@ -340,6 +360,10 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
     if (!daysOverride) {
       setStockIntraday(null);
       setStockIntradayErr("");
+      setStockStructure(null);
+      setStockStructureErr("");
+      setStockAnalog(null);
+      setStockAnalogErr("");
     }
     setError("");
     try {
@@ -355,6 +379,17 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
             setStockIntraday(null);
             setStockIntradayErr(err instanceof Error ? err.message : "实时分时拉取失败");
           });
+        setStockAnalogLoading(true);
+        fetchMarketAnalog(detail.stock.ts_code, 50)
+          .then((res) => {
+            setStockAnalog(res);
+            setStockAnalogErr("");
+          })
+          .catch((err) => {
+            setStockAnalog(null);
+            setStockAnalogErr(err instanceof Error ? err.message : "历史相似形态检索失败");
+          })
+          .finally(() => setStockAnalogLoading(false));
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : `查询 ${trimmed} 失败`);
@@ -395,6 +430,28 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
     }, 10000);
     return () => window.clearInterval(id);
   }, [stockDetail, stockChartMode, stockIntraday?.is_trading_session]);
+
+  // Load 5m/15m/30m/60m price structure whenever structure5m tab is active or timeframe changes
+  const loadStockStructure = useCallback(
+    (tsCode: string, period: "m5" | "m15" | "m30" | "m60", count: number) => {
+      setStockStructureErr("");
+      fetchMarketStructure(tsCode, period, count)
+        .then((res) => {
+          setStockStructure(res);
+          setStockStructureErr("");
+        })
+        .catch((err) => {
+          setStockStructure(null);
+          setStockStructureErr(err instanceof Error ? err.message : "5分钟结构拉取失败");
+        });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!stockDetail || stockChartMode !== "structure5m") return;
+    loadStockStructure(stockDetail.stock.ts_code, structPeriod, structCount);
+  }, [stockDetail, stockChartMode, structPeriod, structCount, loadStockStructure]);
 
   // Poll DB sync status when panel open or sync is running
   useEffect(() => {
@@ -497,6 +554,16 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
             <span>{syncStatus?.running ? `更新中 ${syncStatus.step_num}/${syncStatus.step_total}` : "更新数据库"}</span>
           </button>
 
+          <button
+            type="button"
+            className={tab === "help" ? "mk-btn mk-btn--primary" : "mk-btn"}
+            onClick={() => setTab("help")}
+            title="策略原理、名词与常用指标百科"
+          >
+            <HelpCircle size={14} />
+            <span>帮助</span>
+          </button>
+
           {onSwitchLegacy ? (
             <button type="button" className="mk-btn mk-btn--ghost" onClick={onSwitchLegacy}>
               旧版自选台
@@ -514,6 +581,10 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
           <Radio size={15} />
           <span>盘中实时雷达</span>
         </button>
+        <button type="button" className={tab === "risk" ? "mk-tab mk-tab--active" : "mk-tab"} onClick={() => setTab("risk")}>
+          <ShieldAlert size={15} />
+          <span>重大预警与两融</span>
+        </button>
         <button type="button" className={tab === "boards" ? "mk-tab mk-tab--active" : "mk-tab"} onClick={() => setTab("boards")}>
           <Layers size={15} />
           <span>板块轮动与9大方向</span>
@@ -529,6 +600,10 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
         <button type="button" className={tab === "backtest" ? "mk-tab mk-tab--active" : "mk-tab"} onClick={() => setTab("backtest")}>
           <BarChart3 size={15} />
           <span>Rust 约束回测实验室</span>
+        </button>
+        <button type="button" className={tab === "help" ? "mk-tab mk-tab--active" : "mk-tab"} onClick={() => setTab("help")}>
+          <HelpCircle size={15} />
+          <span>帮助与指标百科</span>
         </button>
         <div className="mk-tabs__meta">
           <span>数据截至 <strong>{fmtDate(overview?.as_of_date ?? health?.latest_trade_date)}</strong></span>
@@ -556,6 +631,8 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
 
       <main className="mk-body">
         {tab === "radar" ? <LiveRadarTab onSelectStock={(q) => void openStock(q)} /> : null}
+        {tab === "risk" ? <RiskSignalsPanel onSelectStock={(q) => void openStock(q)} /> : null}
+        {tab === "help" ? <HelpGlossaryPanel /> : null}
         {tab === "overview" ? (
           <div className="mk-stack">
             <section className="mk-kpi-grid">
@@ -858,11 +935,13 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
                 </table>
               </div>
             </section>
+            <SectorLinkagePanel onSelectStock={(q) => void openStock(q)} />
           </div>
         ) : null}
 
         {tab === "leaders" ? (
           <div className="mk-stack">
+            <DragonLifecyclePanel dateInput={dateInput} onSelectStock={(q) => void openStock(q)} />
             <section className="mk-card">
               <div className="mk-card__head">
                 <h2>六类客观龙头候选（仅复盘观察与风险标注）</h2>
@@ -1032,13 +1111,18 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
           <div className="mk-stack">
             <section className="mk-card">
               <div className="mk-card__head">
-                <h2>Rust + Rayon A 股真实约束回测实验室（10 大策略同屏对比）</h2>
-                <span>强制 T+1 · 一字涨停拦截 · 一字跌停顺延卖出 · 保留退市股 · 显式双边摩擦</span>
+                <h2>Rust + Rayon A 股真实约束回测实验室（15 大策略 · 含 5 大实证超短战法）</h2>
+                <span>强制 T+1 · 严格因果 9:25 竞价触发 · 一字涨停拦截 · 跌停顺延 · 保留退市股 · 显式双边摩擦</span>
               </div>
               <div className="mk-bt-controls">
                 <label>
                   <span>单策略深钻</span>
                   <select value={btStrategy} onChange={(e) => setBtStrategy(e.target.value)}>
+                    <option value="chinext_20cm_panic_rebound">[超短] 20cm 创业板强势股恐慌低开反抽 (H=1)</option>
+                    <option value="bull_crash_open_rebound">[超短] 多头趋势急杀隔夜错杀反抽 (H=1)</option>
+                    <option value="ice_point_anti_nuclear">[超短] 情绪冰点强势股反核低吸 (H=1)</option>
+                    <option value="zhaban_weak_to_strong">[超短] 炸板次日竞价弱转强 (H=1)</option>
+                    <option value="leader_first_yin_open">[超短] 真·连板龙头首阴反核承接 (H=1)</option>
                     <option value="rsrs_timing">[择时] 光大金工 RSRS 修正斜率择时</option>
                     <option value="board_momentum_rotation">[轮动] 行业板块 R² 加权斜率轮动</option>
                     <option value="pocket_pivot_rps">[启动] 陶博士 RPS + 口袋支点</option>
@@ -1063,9 +1147,21 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
                   <span>亏钱效应过滤上限 (留空不过滤)</span>
                   <input value={btMaxLoss} onChange={(e) => setBtMaxLoss(e.target.value)} placeholder="如 45 或 65" />
                 </label>
+                <button
+                  type="button"
+                  className="mk-btn"
+                  onClick={() => {
+                    setBtHold("1");
+                    setBtCatFilter("超短战法");
+                    void handleRunCompare(1);
+                  }}
+                  disabled={btCompareBusy}
+                >
+                  <span>一键超短对比 (H=1)</span>
+                </button>
                 <button type="button" className="mk-btn mk-btn--primary" onClick={() => void handleRunCompare()} disabled={btCompareBusy}>
                   <Play size={14} />
-                  <span>{btCompareBusy ? "10策略并行回测中..." : "10 策略同屏对比排行"}</span>
+                  <span>{btCompareBusy ? "15策略并行回测中..." : "15 策略同屏对比排行"}</span>
                 </button>
                 <button type="button" className="mk-btn" onClick={() => void handleRunBacktest()} disabled={btBusy}>
                   <span>{btBusy ? "计算中..." : "单策略深钻"}</span>
@@ -1083,8 +1179,16 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
             {btCompare ? (
               <section className="mk-card">
                 <div className="mk-card__head">
-                  <h2>10 大开源经典策略 · 同屏真实约束排行榜</h2>
+                  <h2>15 大开源经典 & 超短战法 · 同屏真实约束排行榜</h2>
                   <div className="mk-filters">
+                    <select
+                      value={btCatFilter}
+                      onChange={(e) => setBtCatFilter(e.target.value as "ALL" | "超短战法" | "CLASSIC")}
+                    >
+                      <option value="ALL">全部 15 大策略</option>
+                      <option value="超短战法">仅看 5 大超短战法</option>
+                      <option value="CLASSIC">仅看 10 大经典波段/轮动/接力</option>
+                    </select>
                     <select
                       value={btSortKey}
                       onChange={(e) => setBtSortKey(e.target.value as "oos_mean" | "overall_pf" | "overall_win" | "overall_mean")}
@@ -1116,6 +1220,11 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
                     </thead>
                     <tbody>
                       {[...btCompare.strategies]
+                        .filter((r) => {
+                          if (btCatFilter === "超短战法") return r.category === "超短战法";
+                          if (btCatFilter === "CLASSIC") return r.category !== "超短战法";
+                          return true;
+                        })
                         .sort((a, b) => {
                           if (btSortKey === "overall_pf") return (b.overall.profit_factor ?? -1) - (a.overall.profit_factor ?? -1);
                           if (btSortKey === "overall_win") return (b.overall.win_rate_pct ?? -1) - (a.overall.win_rate_pct ?? -1);
@@ -1321,6 +1430,13 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
                   </button>
                   <button
                     type="button"
+                    className={stockChartMode === "structure5m" ? "mk-btn mk-btn--primary" : "mk-btn"}
+                    onClick={() => setStockChartMode("structure5m")}
+                  >
+                    5分钟结构 (SMC/中枢)
+                  </button>
+                  <button
+                    type="button"
                     className={stockChartMode === "kline" ? "mk-btn mk-btn--primary" : "mk-btn"}
                     onClick={() => setStockChartMode("kline")}
                   >
@@ -1365,10 +1481,26 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
                 ) : (
                   <div className="mk-intraday-empty">{stockIntradayErr || "正在拉取个股实时分时..."}</div>
                 )
+              ) : stockChartMode === "structure5m" ? (
+                stockStructure ? (
+                  <StockStructure5m
+                    data={stockStructure}
+                    period={structPeriod}
+                    count={structCount}
+                    onChangeConfig={(np, nc) => {
+                      setStructPeriod(np);
+                      setStructCount(nc);
+                    }}
+                    onRefresh={() => loadStockStructure(stockDetail.stock.ts_code, structPeriod, structCount)}
+                  />
+                ) : (
+                  <div className="mk-intraday-empty">{stockStructureErr || "正在拉取 5 分钟价格结构与缠论中枢..."}</div>
+                )
               ) : (
                 <StockKlinePro
                   bars={stockDetail.bars}
                   cyq={stockDetail.cyq}
+                  majorSignals={stockDetail.major_signals}
                   days={stockDays}
                   onChangeDays={(d) => {
                     setStockDays(d);
@@ -1376,6 +1508,138 @@ export function FullMarketWorkbench({ onSwitchLegacy }: { onSwitchLegacy?: () =>
                   }}
                 />
               )}
+
+              {/* Historical Analog K-NN Empirical Forecast (Pure Rust + Rayon) */}
+              <AnalogForecastPanel
+                data={stockAnalog}
+                loading={stockAnalogLoading}
+                error={stockAnalogErr}
+                onSelectStock={(code) => void openStock(code)}
+              />
+
+              {/* CAPM Alpha / Beta Risk Attribution & Board Lead-Lag */}
+              {(stockDetail.alpha_beta_market || stockDetail.alpha_beta_board) ? (
+                <div className="mk-drawer-sec">
+                  <h4>CAPM 阿尔法 / 贝塔归因与板块联动（滚动 OLS）</h4>
+                  <div className="mk-ab-grid">
+                    {[stockDetail.alpha_beta_market, stockDetail.alpha_beta_board]
+                      .filter((x): x is NonNullable<typeof x> => x != null)
+                      .map((ab) => (
+                        <div key={`${ab.benchmark_code}-${ab.window_days}`} className="mk-ab-card">
+                          <div className="mk-ab-card__head">
+                            <strong>vs {ab.benchmark_name} ({ab.window_days}日)</strong>
+                            <span className="mk-pill mk-pill--info">{ab.style_label}</span>
+                          </div>
+                          <div className="mk-ab-nums mk-mono">
+                            <div>
+                              <span className="mk-muted">年化Alpha</span>
+                              <strong className={ab.alpha_ann_pct >= 0 ? "mk-up" : "mk-down"}>
+                                {ab.alpha_ann_pct >= 0 ? "+" : ""}
+                                {ab.alpha_ann_pct.toFixed(1)}%
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="mk-muted">Beta (β)</span>
+                              <strong>{ab.beta.toFixed(2)}</strong>
+                            </div>
+                            <div>
+                              <span className="mk-muted">上行β⁺ / 下行β⁻</span>
+                              <strong>
+                                <span className="mk-up">{ab.upside_beta?.toFixed(2) ?? "—"}</span> /{" "}
+                                <span className="mk-down">{ab.downside_beta?.toFixed(2) ?? "—"}</span>
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="mk-muted">特质波动 IVol</span>
+                              <strong>{ab.ivol_ann_pct.toFixed(1)}%</strong>
+                            </div>
+                            <div>
+                              <span className="mk-muted">信息比 IR / R²</span>
+                              <strong>
+                                {ab.info_ratio?.toFixed(2) ?? "—"} · {(ab.r_squared * 100).toFixed(0)}%
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="mk-muted">相关 / Lead-Lag</span>
+                              <strong>
+                                {ab.corr.toFixed(2)} ·{" "}
+                                <span className={(ab.lead_lag_score ?? 0) > 0.05 ? "mk-up" : "mk-muted"}>
+                                  {ab.lead_lag_score != null ? `${ab.lead_lag_score >= 0 ? "+" : ""}${ab.lead_lag_score.toFixed(2)}` : "—"}
+                                </span>
+                              </strong>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Individual Stock Margin Financing Telemetry */}
+              {stockDetail.margin ? (
+                <div className="mk-drawer-sec">
+                  <h4>
+                    个股融资盘与杠杆风险（截至 {fmtDate(stockDetail.margin.as_of_date)}）{" "}
+                    <span className={`mk-pill ${stockDetail.margin.trap_warning ? "mk-pill--bad" : "mk-pill--info"}`}>
+                      {stockDetail.margin.crowding_label}
+                    </span>
+                  </h4>
+                  {stockDetail.margin.trap_warning ? (
+                    <div className="mk-error" style={{ marginBottom: 8 }}>
+                      ⚠ {stockDetail.margin.trap_warning}
+                    </div>
+                  ) : null}
+                  <div className="mk-micro-grid mk-micro-grid--4col">
+                    <div className="mk-micro-cell">
+                      <span>融资余额</span>
+                      <strong className="mk-mono">{stockDetail.margin.margin_balance_yi.toFixed(2)}亿</strong>
+                      <small>
+                        1日 {stockDetail.margin.margin_net_buy_1d_yi != null ? `${stockDetail.margin.margin_net_buy_1d_yi >= 0 ? "+" : ""}${stockDetail.margin.margin_net_buy_1d_yi.toFixed(2)}亿` : "—"}
+                      </small>
+                    </div>
+                    <div className="mk-micro-cell">
+                      <span>5日融资净变动</span>
+                      <strong className={`mk-mono ${(stockDetail.margin.margin_net_buy_5d_yi ?? 0) >= 0 ? "mk-up" : "mk-down"}`}>
+                        {stockDetail.margin.margin_net_buy_5d_yi != null
+                          ? `${stockDetail.margin.margin_net_buy_5d_yi >= 0 ? "+" : ""}${stockDetail.margin.margin_net_buy_5d_yi.toFixed(2)}亿`
+                          : "—"}
+                      </strong>
+                      <small>当日买入 {stockDetail.margin.margin_buy_yi.toFixed(2)}亿</small>
+                    </div>
+                    <div className="mk-micro-cell">
+                      <span>融资占流通市值</span>
+                      <strong className={`mk-mono ${(stockDetail.margin.margin_to_float_mv_pct ?? 0) >= 8 ? "mk-gold" : ""}`}>
+                        {stockDetail.margin.margin_to_float_mv_pct != null ? `${stockDetail.margin.margin_to_float_mv_pct.toFixed(2)}%` : "—"}
+                      </strong>
+                      <small>高于5%偏高 · 高于8%极度拥挤</small>
+                    </div>
+                    <div className="mk-micro-cell">
+                      <span>融资买入占成交额</span>
+                      <strong className="mk-mono">
+                        {stockDetail.margin.margin_buy_to_amount_pct != null ? `${stockDetail.margin.margin_buy_to_amount_pct.toFixed(1)}%` : "—"}
+                      </strong>
+                      <small>融券余额 {stockDetail.margin.short_balance_yi?.toFixed(3) ?? "0"}亿</small>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Daily Non-Repainting Divergences & Major Structural Signals */}
+              {stockDetail.major_signals && stockDetail.major_signals.length > 0 ? (
+                <div className="mk-drawer-sec">
+                  <h4>日线重大信号与无未来函数背离（右窗冻结确认）</h4>
+                  <div className="mk-sig-timeline">
+                    {[...stockDetail.major_signals].reverse().map((sig, idx) => (
+                      <div key={`${sig.code}-${sig.trade_date}-${idx}`} className={`mk-dsig-row mk-dsig-row--${sig.severity}`}>
+                        <span className="mk-dsig-tag">{sig.short_tag}</span>
+                        <span className="mk-mono mk-muted">{fmtDate(sig.trade_date)}</span>
+                        <strong>{sig.title}</strong>
+                        <span className="mk-dsig-detail">{sig.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
 
               {stockDetail.boards.length > 0 ? (
                 <div className="mk-tag-list">

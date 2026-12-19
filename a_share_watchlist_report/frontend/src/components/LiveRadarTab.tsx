@@ -7,12 +7,17 @@ const DEFAULT_WATCHLIST = ["002685", "002642", "300750", "600519", "000001"];
 const ALERT_FILTERS: Array<{ code: string; label: string }> = [
   { code: "ALL", label: "全部股票" },
   { code: "HAS_ALERT", label: "仅看异动" },
+  { code: "CHINEXT_20CM_REBOUND_LIVE", label: "20cm恐慌反抽" },
+  { code: "ZHABAN_W2S_LIVE", label: "炸板弱转强" },
+  { code: "PANIC_REBOUND_LIVE", label: "多头/首阴反核" },
+  { code: "ULTRASHORT_PREP", label: "明日竞价观察" },
   { code: "LIMIT_UP_BROKEN", label: "炸板预警" },
   { code: "LIMIT_UP_SEAL", label: "封板监控" },
   { code: "PRE_LIMIT_SURGE", label: "半路冲板" },
   { code: "WEAK_TO_STRONG_LIVE", label: "水下弱转强" },
   { code: "VWAP_PULLBACK_LIVE", label: "回踩均价" },
   { code: "BULL_TRAP_LIVE", label: "冲高回落" },
+  { code: "TAIL_TRAP_WARN", label: "尾盘急拉警示" },
   { code: "DEEP_DROP_WARN", label: "深水/跌停" }
 ];
 
@@ -31,7 +36,7 @@ function loadWatchlist(): string[] {
 }
 
 export function LiveRadarTab({ onSelectStock }: { onSelectStock: (query: string) => void }) {
-  const [pool, setPool] = useState<"leaders" | "hot_boards" | "active_top" | "watchlist">("leaders");
+  const [pool, setPool] = useState<"leaders" | "ultrashort" | "hot_boards" | "active_top" | "watchlist">("leaders");
   const [watchlist, setWatchlist] = useState<string[]>(() => loadWatchlist());
   const [addInput, setAddInput] = useState("");
   const [alertFilter, setAlertFilter] = useState<string>("ALL");
@@ -142,6 +147,7 @@ export function LiveRadarTab({ onSelectStock }: { onSelectStock: (query: string)
           {(
             [
               ["leaders", "昨日涨停与核心龙头池"],
+              ["ultrashort", "超短战法池 (炸板/20cm/反核)"],
               ["hot_boards", "强势龙头与热点前排"],
               ["active_top", "全市场高成交活跃Top90"],
               ["watchlist", `自选盯盘池 (${watchlist.length})`]

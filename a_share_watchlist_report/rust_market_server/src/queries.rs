@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
 
 use crate::daily_tech::{
-    compute_daily_technicals_and_cyq, CyqSummary, EnrichedDailyBar, RawDailyBar,
+    compute_capm_alpha_beta, compute_daily_technicals_and_cyq,
+    detect_daily_divergences_and_major_signals, AlphaBetaMetrics, CyqSummary, DailySignalEvent,
+    EnrichedDailyBar, RawDailyBar,
 };
 use crate::db::{open_readonly, resolve_date, table_exists};
 
@@ -228,6 +230,20 @@ pub struct StockBoardTag {
     pub snapshot_date: i32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StockMarginSummary {
+    pub as_of_date: i32,
+    pub margin_balance_yi: f64,
+    pub margin_buy_yi: f64,
+    pub margin_net_buy_1d_yi: Option<f64>,
+    pub margin_net_buy_5d_yi: Option<f64>,
+    pub short_balance_yi: Option<f64>,
+    pub margin_to_float_mv_pct: Option<f64>,
+    pub margin_buy_to_amount_pct: Option<f64>,
+    pub crowding_label: &'static str,
+    pub trap_warning: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct StockDetailResponse {
     pub ok: bool,
@@ -235,6 +251,11 @@ pub struct StockDetailResponse {
     pub boards: Vec<StockBoardTag>,
     pub bars: Vec<EnrichedDailyBar>,
     pub cyq: Option<CyqSummary>,
+    pub alpha_beta_market: Option<AlphaBetaMetrics>,
+    pub alpha_beta_market_120d: Option<AlphaBetaMetrics>,
+    pub alpha_beta_board: Option<AlphaBetaMetrics>,
+    pub margin: Option<StockMarginSummary>,
+    pub major_signals: Vec<DailySignalEvent>,
     pub recent_a_kill_events: Vec<AKillEventRow>,
 }
 
@@ -999,6 +1020,182 @@ pub fn query_stock(db_path: &Path, query: &str, days: i32) -> Result<StockDetail
     raw_bars.reverse();
     let (bars, cyq) = compute_daily_technicals_and_cyq(&raw_bars, lim as usize);
 
+    // 1. Compute daily return series from QFQ raw_bars for CAPM Alpha/Beta attribution
+    let mut stock_rets: Vec<(i32, f64)> = Vec::with_capacity(raw_bars.len());
+    for i in 1..raw_bars.len() {
+        let p0 = raw_bars[i - 1].close;
+        let p1 = raw_bars[i].close;
+        if p0 > 0.0 && p1 > 0.0 {
+            stock_rets.push((raw_bars[i].trade_date, p1 / p0 - 1.0));
+        }
+    }
+
+    // Load CSI 300 benchmark returns from index_daily
+    let min_dt = raw_bars.first().map(|b| b.trade_date).unwrap_or(20200101);
+    let mut bench_rets: HashMap<i32, f64> = HashMap::new();
+    if table_exists(&con, "index_daily") {
+        if let Ok(mut idx_stmt) = con.prepare(
+            "SELECT trade_date, close
+             FROM index_daily
+             WHERE ts_code = '000300.SH' AND trade_date >= ?
+             ORDER BY trade_date ASC",
+        ) {
+            if let Ok(iter) = idx_stmt.query_map([min_dt], |r| {
+                Ok((r.get::<_, i32>(0)?, r.get::<_, f64>(1)?))
+            }) {
+                let idx_bars: Vec<(i32, f64)> = iter.flatten().collect();
+                for w in idx_bars.windows(2) {
+                    if w[0].1 > 0.0 {
+                        bench_rets.insert(w[1].0, w[1].1 / w[0].1 - 1.0);
+                    }
+                }
+            }
+        }
+    }
+    let alpha_beta_market = compute_capm_alpha_beta(&stock_rets, &bench_rets, "000300.SH", "沪深300", 60);
+    let alpha_beta_market_120d = compute_capm_alpha_beta(&stock_rets, &bench_rets, "000300.SH", "沪深300", 120);
+
+    // Primary industry/concept board CAPM + Lead-Lag attribution
+    let primary_board = boards
+        .iter()
+        .find(|b| b.board_type.as_deref() == Some("industry"))
+        .or_else(|| boards.iter().find(|b| b.board_type.as_deref() == Some("sub_industry")))
+        .or_else(|| boards.first());
+    let alpha_beta_board = if let Some(pb) = primary_board {
+        let sym_key = pb.board_id.split('.').next().unwrap_or(&pb.board_id);
+        let mut b_rets: HashMap<i32, f64> = HashMap::new();
+        if let Ok(mut bs) = con.prepare(
+            "SELECT trade_date, close
+             FROM board_daily
+             WHERE symbol = ? AND trade_date >= ?
+             ORDER BY trade_date ASC",
+        ) {
+            if let Ok(iter) = bs.query_map(duckdb::params![sym_key, min_dt], |r| {
+                Ok((r.get::<_, i32>(0)?, r.get::<_, f64>(1)?))
+            }) {
+                let b_bars: Vec<(i32, f64)> = iter.flatten().collect();
+                for w in b_bars.windows(2) {
+                    if w[0].1 > 0.0 {
+                        b_rets.insert(w[1].0, w[1].1 / w[0].1 - 1.0);
+                    }
+                }
+            }
+        }
+        let b_name = pb.name.as_deref().unwrap_or(&pb.board_id);
+        compute_capm_alpha_beta(&stock_rets, &b_rets, &pb.board_id, b_name, 60)
+    } else {
+        None
+    };
+
+    // 2. Non-repainting daily divergences & major structural signals
+    let mut major_signals = detect_daily_divergences_and_major_signals(&bars, cyq.as_ref());
+
+    // 3. Individual stock margin financing snapshot (from margin_stock_daily)
+    let margin = if table_exists(&con, "margin_stock_daily") {
+        con.prepare(
+            "SELECT trade_date, margin_balance, margin_buy, margin_net_buy, short_balance
+             FROM margin_stock_daily
+             WHERE ts_code = ?
+             ORDER BY trade_date DESC
+             LIMIT 6",
+        )
+        .ok()
+        .and_then(|mut ms| {
+            let rows: Vec<(i32, Option<f64>, Option<f64>, Option<f64>, Option<f64>)> = ms
+                .query_map([&stock.ts_code], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .ok()?
+                .flatten()
+                .collect();
+            let first = rows.first()?;
+            let mb = first.1?;
+            let mb_yi = (mb / 1e8 * 100.0).round() / 100.0;
+            let buy_yi = (first.2.unwrap_or(0.0) / 1e8 * 100.0).round() / 100.0;
+            let net_1d_yi = first.3.map(|v| (v / 1e8 * 1000.0).round() / 1000.0);
+            let net_5d_yi = if rows.len() >= 2 {
+                rows.last()
+                    .and_then(|oldest| oldest.1)
+                    .map(|old_mb| ((mb - old_mb) / 1e8 * 1000.0).round() / 1000.0)
+            } else {
+                None
+            };
+            let sb_yi = first.4.map(|v| (v / 1e8 * 1000.0).round() / 1000.0);
+
+            let last_bar = bars.last();
+            let margin_to_float_mv_pct = last_bar
+                .and_then(|b| b.float_mv)
+                .filter(|&fm| fm > 0.0)
+                .map(|fm| ((mb / fm) * 10000.0).round() / 100.0);
+            let margin_buy_to_amount_pct = last_bar
+                .filter(|b| b.amount > 0.0)
+                .map(|b| ((first.2.unwrap_or(0.0) / b.amount) * 10000.0).round() / 100.0);
+
+            let crowding_label = if margin_to_float_mv_pct.map(|p| p >= 8.0).unwrap_or(false)
+                || margin_buy_to_amount_pct.map(|p| p >= 18.0).unwrap_or(false)
+            {
+                "高杠杆极度拥挤"
+            } else if margin_to_float_mv_pct.map(|p| p >= 5.0).unwrap_or(false)
+                || margin_buy_to_amount_pct.map(|p| p >= 12.0).unwrap_or(false)
+            {
+                "杠杆占比偏高"
+            } else {
+                "杠杆水平正常"
+            };
+
+            let ret_5d = last_bar.and_then(|b| b.ret_5d).unwrap_or(0.0);
+            let below_ma20 = last_bar
+                .and_then(|b| b.ma20.map(|m| b.close < m))
+                .unwrap_or(false);
+            let trap_warning = if net_5d_yi.map(|n5| n5 > 0.05).unwrap_or(false)
+                && ret_5d <= -0.07
+                && below_ma20
+            {
+                Some(format!(
+                    "近5日融资余额逆势净增 {:+.2}亿 但股价跌 {:.1}% 且跌破MA20，存在融资盘深套踩踏风险",
+                    net_5d_yi.unwrap_or(0.0),
+                    ret_5d * 100.0
+                ))
+            } else if margin_to_float_mv_pct.map(|p| p >= 8.0).unwrap_or(false) && ret_5d <= -0.05 {
+                Some(format!(
+                    "融资余额占流通市值达 {:.2}% 且近期走弱({:.1}%)，高杠杆拥挤需防多杀多",
+                    margin_to_float_mv_pct.unwrap_or(0.0),
+                    ret_5d * 100.0
+                ))
+            } else {
+                None
+            };
+
+            if let (Some(warn_txt), Some(lb)) = (trap_warning.as_ref(), last_bar) {
+                major_signals.push(DailySignalEvent {
+                    trade_date: lb.trade_date,
+                    price: lb.close,
+                    code: "MARGIN_TRAP_WARN",
+                    short_tag: "融警",
+                    title: "融资盘深套/高杠杆警告",
+                    severity: "critical",
+                    category: "MARGIN",
+                    detail: warn_txt.clone(),
+                });
+            }
+
+            Some(StockMarginSummary {
+                as_of_date: first.0,
+                margin_balance_yi: mb_yi,
+                margin_buy_yi: buy_yi,
+                margin_net_buy_1d_yi: net_1d_yi,
+                margin_net_buy_5d_yi: net_5d_yi,
+                short_balance_yi: sb_yi,
+                margin_to_float_mv_pct,
+                margin_buy_to_amount_pct,
+                crowding_label,
+                trap_warning,
+            })
+        })
+    } else {
+        None
+    };
+
     let mut ak_stmt = con
         .prepare(
             "SELECT trade_date, ts_code, symbol, name, board, close, ret_1d, amount,
@@ -1047,6 +1244,11 @@ pub fn query_stock(db_path: &Path, query: &str, days: i32) -> Result<StockDetail
         boards,
         bars,
         cyq,
+        alpha_beta_market,
+        alpha_beta_market_120d,
+        alpha_beta_board,
+        margin,
+        major_signals,
         recent_a_kill_events,
     })
 }

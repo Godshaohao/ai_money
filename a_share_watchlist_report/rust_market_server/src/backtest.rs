@@ -57,8 +57,16 @@ pub struct StrategyMeta {
 pub enum StrategyKind {
     /// Standard per-stock WHERE predicate directly on stock_factors_daily (sf), stock_basic (sb), stock_status_snapshot (ss)
     StockSimple(&'static str),
-    /// Per-stock SQL CTE that produces (trade_date, ts_code) signal keys with causal window functions
+    /// Per-stock SQL CTE that produces (trade_date, ts_code) signal keys with causal window functions (4 params: warm_start, eff_end, start_date, eff_end)
     StockCustomCte(&'static str),
+    /// Ultra-short causal 9:25 auction-gap triggered strategy: SQL produces candidate (trade_date, ts_code) on day T (2 params: start_date, eff_end),
+    /// and T+1 9:25 open gap (hfq_open[T+1]/hfq_close[T]-1) must fall in [min_gap, max_gap] to place order at T+1 open.
+    StockAuctionGap {
+        sql: &'static str,
+        min_gap: f64,
+        max_gap: f64,
+        note: &'static str,
+    },
     /// Guangda Securities RSRS modified slope timing on CSI 300 (000300.SH)
     RsrsTiming,
     /// Industry board R^2-weighted 20d log-slope momentum rotation on board_daily
@@ -260,12 +268,141 @@ pub fn strategy_spec(id: &str) -> Option<(StrategyMeta, StrategyKind)> {
             },
             StrategyKind::BoardMomentumRotation,
         )),
+        "chinext_20cm_panic_rebound" => Some((
+            StrategyMeta {
+                id: "chinext_20cm_panic_rebound",
+                name: "20cm 创业板强势股恐慌低开反抽",
+                category: "超短战法",
+                description: "创业板300强势基因(近10日涨停或20日涨>=20%且站上MA60)+T日急跌<=-5%+T+1竞价恐慌低开[-6%,-1.5%]承接(建议H=1隔日超短)",
+            },
+            StrategyKind::StockAuctionGap {
+                sql: "SELECT sf.trade_date, sf.ts_code
+                      FROM stock_factors_daily sf
+                      LEFT JOIN stock_basic sb ON sb.ts_code = sf.ts_code
+                      LEFT JOIN stock_status_snapshot ss ON ss.ts_code = sf.ts_code AND ss.snapshot_date = sf.trade_date
+                      WHERE sf.trade_date BETWEEN ? AND ?
+                        AND COALESCE(ss.is_st, sb.is_st, FALSE) = FALSE
+                        AND sf.board = 'CHINEXT'
+                        AND (sf.limit_up_cnt_10d >= 1 OR sf.ret_20d >= 0.20)
+                        AND sf.ret_1d <= -0.05
+                        AND sf.is_limit_down = FALSE
+                        AND sf.above_ma60 = TRUE
+                        AND sf.amount_ma5 >= 3e8",
+                min_gap: -0.060,
+                max_gap: -0.015,
+                note: "严格因果 9:25 竞价低开 [-6.0%, -1.5%] 触发 · 推荐持仓 H=1 隔日超短",
+            },
+        )),
+        "bull_crash_open_rebound" => Some((
+            StrategyMeta {
+                id: "bull_crash_open_rebound",
+                name: "多头趋势急杀隔夜错杀反抽",
+                category: "超短战法",
+                description: "中期多头(站上MA60且20日涨幅前30%)+T日非跌停急杀<=-6%+T+1竞价低开[-5%,-1%]逆势承接(建议H=1隔日超短)",
+            },
+            StrategyKind::StockAuctionGap {
+                sql: "SELECT sf.trade_date, sf.ts_code
+                      FROM stock_factors_daily sf
+                      LEFT JOIN stock_basic sb ON sb.ts_code = sf.ts_code
+                      LEFT JOIN stock_status_snapshot ss ON ss.ts_code = sf.ts_code AND ss.snapshot_date = sf.trade_date
+                      WHERE sf.trade_date BETWEEN ? AND ?
+                        AND COALESCE(ss.is_st, sb.is_st, FALSE) = FALSE
+                        AND sf.above_ma60 = TRUE
+                        AND sf.ret_20d_pct_rank >= 0.70
+                        AND sf.ret_1d <= -0.06
+                        AND sf.is_limit_down = FALSE
+                        AND sf.amount_ma5 >= 3e8",
+                min_gap: -0.050,
+                max_gap: -0.010,
+                note: "严格因果 9:25 竞价低开 [-5.0%, -1.0%] 触发 · 推荐持仓 H=1 隔日超短",
+            },
+        )),
+        "ice_point_anti_nuclear" => Some((
+            StrategyMeta {
+                id: "ice_point_anti_nuclear",
+                name: "情绪冰点强势股反核低吸",
+                category: "超短战法",
+                description: "全市场情绪冰点(亏钱效应>=55或上涨家数<=25%)+近10日涨停基因且MA60上+T日跌<=-4%+T+1竞价低开[-5%,-1%]博弈冰点修复",
+            },
+            StrategyKind::StockAuctionGap {
+                sql: "SELECT sf.trade_date, sf.ts_code
+                      FROM stock_factors_daily sf
+                      LEFT JOIN stock_basic sb ON sb.ts_code = sf.ts_code
+                      LEFT JOIN stock_status_snapshot ss ON ss.ts_code = sf.ts_code AND ss.snapshot_date = sf.trade_date
+                      LEFT JOIN dragon_feedback_daily df ON df.trade_date = sf.trade_date
+                      LEFT JOIN market_metrics_daily mm ON mm.trade_date = sf.trade_date
+                      WHERE sf.trade_date BETWEEN ? AND ?
+                        AND COALESCE(ss.is_st, sb.is_st, FALSE) = FALSE
+                        AND (COALESCE(df.dragon_bearish_index, 0.0) >= 55.0 OR COALESCE(mm.up_ratio, 1.0) <= 0.25)
+                        AND sf.limit_up_cnt_10d >= 1
+                        AND sf.ret_1d <= -0.04
+                        AND sf.is_limit_down = FALSE
+                        AND sf.above_ma60 = TRUE
+                        AND sf.amount_ma5 >= 3e8",
+                min_gap: -0.050,
+                max_gap: -0.010,
+                note: "严格因果 9:25 竞价低开 [-5.0%, -1.0%] + 情绪冰点共振 · 推荐 H=1",
+            },
+        )),
+        "zhaban_weak_to_strong" => Some((
+            StrategyMeta {
+                id: "zhaban_weak_to_strong",
+                name: "炸板次日竞价弱转强",
+                category: "超短战法",
+                description: "T日盘中触及涨停但炸板未封(站上MA20/MA60且成交>=3亿)+T+1集合竞价超预期高开[+1.5%,+6.0%](非一字可成交)",
+            },
+            StrategyKind::StockAuctionGap {
+                sql: "SELECT sf.trade_date, sf.ts_code
+                      FROM stock_factors_daily sf
+                      JOIN daily_bar db ON db.ts_code = sf.ts_code AND db.trade_date = sf.trade_date
+                      LEFT JOIN stock_basic sb ON sb.ts_code = sf.ts_code
+                      LEFT JOIN stock_status_snapshot ss ON ss.ts_code = sf.ts_code AND ss.snapshot_date = sf.trade_date
+                      WHERE sf.trade_date BETWEEN ? AND ?
+                        AND COALESCE(ss.is_st, sb.is_st, FALSE) = FALSE
+                        AND sf.is_limit_up = FALSE AND sf.is_limit_down = FALSE
+                        AND sf.close > 0 AND (1.0 + sf.ret_1d) > 0.1
+                        AND db.high >= (sf.close / (1.0 + sf.ret_1d)) * CASE WHEN sf.board = 'CHINEXT' THEN 1.195 ELSE 1.096 END
+                        AND sf.above_ma20 = TRUE AND sf.above_ma60 = TRUE
+                        AND sf.amount >= 3e8",
+                min_gap: 0.015,
+                max_gap: 0.060,
+                note: "严格因果 9:25 竞价超预期高开 [+1.5%, +6.0%] 触发 · 推荐 H=1 隔日超短",
+            },
+        )),
+        "leader_first_yin_open" => Some((
+            StrategyMeta {
+                id: "leader_first_yin_open",
+                name: "真·连板龙头首阴反核承接",
+                category: "超短战法",
+                description: "严格2板及以上连板龙头首次断板分歧(非涨跌停、成交>=3亿)+T+1竞价恐慌低开[-6%,-1.5%]博弈高标反抽(强周期对照)",
+            },
+            StrategyKind::StockAuctionGap {
+                sql: "SELECT sf.trade_date, sf.ts_code
+                      FROM stock_factors_daily sf
+                      LEFT JOIN stock_basic sb ON sb.ts_code = sf.ts_code
+                      LEFT JOIN stock_status_snapshot ss ON ss.ts_code = sf.ts_code AND ss.snapshot_date = sf.trade_date
+                      WHERE sf.trade_date BETWEEN ? AND ?
+                        AND COALESCE(ss.is_st, sb.is_st, FALSE) = FALSE
+                        AND sf.prev_streak_limit_up >= 2
+                        AND sf.is_limit_up = FALSE AND sf.is_limit_down = FALSE
+                        AND sf.ret_1d BETWEEN -0.08 AND 0.02
+                        AND sf.amount >= 3e8",
+                min_gap: -0.060,
+                max_gap: -0.015,
+                note: "严格因果 9:25 竞价低开 [-6.0%, -1.5%] 触发 · 游资高标首阴基准对照",
+            },
+        )),
         _ => None,
     }
 }
 
-pub fn all_strategy_ids() -> [&'static str; 10] {
+pub fn all_strategy_ids() -> [&'static str; 15] {
     [
+        "chinext_20cm_panic_rebound",
+        "bull_crash_open_rebound",
+        "ice_point_anti_nuclear",
+        "zhaban_weak_to_strong",
+        "leader_first_yin_open",
         "rsrs_timing",
         "board_momentum_rotation",
         "pocket_pivot_rps",
@@ -497,9 +634,21 @@ pub fn simulate_signals(
     costs: BacktestCosts,
     max_exit_delay_days: usize,
 ) -> (Vec<TradeResult>, ExecutionAudit) {
+    simulate_signals_ex(signals, sym_bars, hold_days, costs, max_exit_delay_days, None)
+}
+
+pub fn simulate_signals_ex(
+    signals: &[SignalRow],
+    sym_bars: &HashMap<String, SymbolBars>,
+    hold_days: usize,
+    costs: BacktestCosts,
+    max_exit_delay_days: usize,
+    open_gap_range: Option<(f64, f64)>,
+) -> (Vec<TradeResult>, ExecutionAudit) {
     let buy_mult = 1.0 + costs.commission_rate + costs.slippage_rate;
     let sell_mult = 1.0 - costs.commission_rate - costs.stamp_duty_rate - costs.slippage_rate;
 
+    let mut triggered_signals = 0usize;
     let mut blocked_suspended = 0usize;
     let mut blocked_limit_up = 0usize;
     let mut blocked_no_exit_horizon = 0usize;
@@ -508,14 +657,38 @@ pub fn simulate_signals(
 
     for sig in signals {
         let Some(bars) = sym_bars.get(&sig.ts_code) else {
-            blocked_suspended += 1;
+            if open_gap_range.is_none() {
+                triggered_signals += 1;
+                blocked_suspended += 1;
+            }
             continue;
         };
 
         let Ok(pos) = bars.dates.binary_search(&sig.expected_entry_date) else {
-            blocked_suspended += 1;
+            if open_gap_range.is_none() {
+                triggered_signals += 1;
+                blocked_suspended += 1;
+            }
             continue;
         };
+
+        // Strictly causal 9:25 auction gap gating (observed at T+1 9:25 BEFORE placing open order)
+        if let Some((min_gap, max_gap)) = open_gap_range {
+            if pos == 0 || bars.dates[pos - 1] != sig.signal_date {
+                continue;
+            }
+            let prev_c = bars.hfq_close[pos - 1];
+            let open_p = bars.hfq_open[pos];
+            if prev_c <= 0.0 || open_p <= 0.0 || !prev_c.is_finite() || !open_p.is_finite() {
+                continue;
+            }
+            let gap = open_p / prev_c - 1.0;
+            if gap < min_gap || gap > max_gap {
+                continue;
+            }
+        }
+
+        triggered_signals += 1;
 
         if bars.unbuyable_open[pos] {
             blocked_limit_up += 1;
@@ -561,7 +734,7 @@ pub fn simulate_signals(
         });
     }
 
-    let evaluable = signals.len().saturating_sub(blocked_no_exit_horizon);
+    let evaluable = triggered_signals.saturating_sub(blocked_no_exit_horizon);
     let fill_rate_pct = if evaluable > 0 {
         round_n((trades.len() as f64) / (evaluable as f64) * 100.0, 2)
     } else {
@@ -569,7 +742,7 @@ pub fn simulate_signals(
     };
 
     let audit = ExecutionAudit {
-        total_signals: signals.len(),
+        total_signals: triggered_signals,
         filled_trades: trades.len(),
         blocked_limit_up_open: blocked_limit_up,
         blocked_suspended,
@@ -1206,7 +1379,7 @@ pub fn run_rust_backtest(
                 db_path, meta, start_date, eff_end, hold_days, oos_split_date, max_loss_effect, run_sweep, t0,
             );
         }
-        StrategyKind::StockSimple(_) | StrategyKind::StockCustomCte(_) => {}
+        StrategyKind::StockSimple(_) | StrategyKind::StockCustomCte(_) | StrategyKind::StockAuctionGap { .. } => {}
     }
 
     let costs = BacktestCosts::default();
@@ -1249,7 +1422,7 @@ pub fn run_rust_backtest(
         )
         .unwrap_or(start_date);
 
-    let (sig_sql, uses_warm_params) = match kind {
+    let (sig_sql, uses_warm_params, open_gap_range, extra_note) = match kind {
         StrategyKind::StockSimple(where_sql) => (
             format!(
                 "WITH sig AS (
@@ -1265,6 +1438,8 @@ pub fn run_rust_backtest(
                 ORDER BY sig.trade_date, sig.ts_code"
             ),
             false,
+            None,
+            None,
         ),
         StrategyKind::StockCustomCte(cte_sql) => (
             format!(
@@ -1275,6 +1450,20 @@ pub fn run_rust_backtest(
                 ORDER BY sig.trade_date, sig.ts_code"
             ),
             true,
+            None,
+            None,
+        ),
+        StrategyKind::StockAuctionGap { sql, min_gap, max_gap, note } => (
+            format!(
+                "WITH sig AS ({sql})
+                SELECT sig.trade_date, sig.ts_code, COALESCE(mc.cycle_state, 'UNKNOWN'),
+                       COALESCE(df.dragon_regime, 'UNKNOWN'), COALESCE(df.dragon_bearish_index, 0.0)
+                FROM sig {cycle_join} {df_join}
+                ORDER BY sig.trade_date, sig.ts_code"
+            ),
+            false,
+            Some((min_gap, max_gap)),
+            Some(note.to_string()),
         ),
         _ => unreachable!(),
     };
@@ -1442,8 +1631,10 @@ pub fn run_rust_backtest(
         entry.one_word_ld.push(one_word_ld);
     }
 
-    let (trades, mut audit) = simulate_signals(&signals, &sym_bars, hold_days, costs, 10);
-    audit.total_signals = raw_total_signals;
+    let (trades, mut audit) = simulate_signals_ex(&signals, &sym_bars, hold_days, costs, 10, open_gap_range);
+    if open_gap_range.is_none() {
+        audit.total_signals = raw_total_signals;
+    }
 
     let (overall, in_sample, out_of_sample, by_market_cycle, by_loss_regime) =
         build_breakdowns(&trades, oos_split_date);
@@ -1452,7 +1643,7 @@ pub fn run_rust_backtest(
         [1usize, 2, 3, 5, 10]
             .par_iter()
             .map(|&h| {
-                let (h_trades, _) = simulate_signals(&signals, &sym_bars, h, costs, 10);
+                let (h_trades, _) = simulate_signals_ex(&signals, &sym_bars, h, costs, 10, open_gap_range);
                 let h_rets: Vec<f64> = h_trades.iter().map(|t| t.net_ret).collect();
                 let s = summarize_returns(&h_rets);
                 HorizonSweepPoint {
@@ -1477,7 +1668,7 @@ pub fn run_rust_backtest(
         strategy_name: meta.name.to_string(),
         category: meta.category.to_string(),
         description: meta.description.to_string(),
-        extra_note: None,
+        extra_note,
         start_date,
         end_date: eff_end,
         hold_days,
@@ -1637,6 +1828,16 @@ fn fetch_stock_signals(
             ),
             true,
         ),
+        StrategyKind::StockAuctionGap { sql, .. } => (
+            format!(
+                "WITH sig AS ({sql})
+                SELECT sig.trade_date, sig.ts_code, COALESCE(mc.cycle_state, 'UNKNOWN'),
+                       COALESCE(df.dragon_regime, 'UNKNOWN'), COALESCE(df.dragon_bearish_index, 0.0)
+                FROM sig {cycle_join} {df_join}
+                ORDER BY sig.trade_date, sig.ts_code"
+            ),
+            false,
+        ),
         _ => return Err("Expected stock strategy".to_string()),
     };
 
@@ -1738,12 +1939,16 @@ pub fn run_all_strategies_compare(
     // 1. Load all stock execution bars ONCE (shared immutably across all 8 stock strategies!)
     let sym_bars = load_symbol_bars(&con, start_date, None)?;
 
-    // 2. Fetch signal lists for the 8 stock strategies on the single connection
-    let mut stock_jobs: Vec<(StrategyMeta, Vec<SignalRow>, usize, u128)> = Vec::new();
+    // 2. Fetch signal lists for all stock strategies on the single connection
+    let mut stock_jobs: Vec<(StrategyMeta, Vec<SignalRow>, usize, Option<(f64, f64)>, Option<&'static str>, u128)> = Vec::new();
     for id in all_strategy_ids() {
         let Some((meta, kind)) = strategy_spec(id) else { continue };
-        match kind {
-            StrategyKind::StockSimple(_) | StrategyKind::StockCustomCte(_) => {
+        match &kind {
+            StrategyKind::StockSimple(_) | StrategyKind::StockCustomCte(_) | StrategyKind::StockAuctionGap { .. } => {
+                let (gap_rng, note) = match kind {
+                    StrategyKind::StockAuctionGap { min_gap, max_gap, note, .. } => (Some((min_gap, max_gap)), Some(note)),
+                    _ => (None, None),
+                };
                 let ts = Instant::now();
                 let (sigs, raw_total) = fetch_stock_signals(
                     &con,
@@ -1756,28 +1961,30 @@ pub fn run_all_strategies_compare(
                     &next_cal_map,
                     max_loss_effect,
                 )?;
-                stock_jobs.push((meta, sigs, raw_total, ts.elapsed().as_millis()));
+                stock_jobs.push((meta, sigs, raw_total, gap_rng, note, ts.elapsed().as_millis()));
             }
             _ => {}
         }
     }
     drop(con);
 
-    // 3. Simulate all 8 stock strategies in parallel with Rayon over the shared &sym_bars
+    // 3. Simulate all stock strategies in parallel with Rayon over the shared &sym_bars
     let costs = BacktestCosts::default();
     let mut strategies: Vec<ArenaStrategyRow> = stock_jobs
         .par_iter()
-        .map(|(meta, sigs, raw_total, sig_ms)| {
+        .map(|(meta, sigs, raw_total, gap_rng, note, sig_ms)| {
             let t_sim = Instant::now();
-            let (trades, mut audit) = simulate_signals(sigs, &sym_bars, hold_days, costs, 10);
-            audit.total_signals = *raw_total;
+            let (trades, mut audit) = simulate_signals_ex(sigs, &sym_bars, hold_days, costs, 10, *gap_rng);
+            if gap_rng.is_none() {
+                audit.total_signals = *raw_total;
+            }
             let (overall, in_sample, out_of_sample, _, _) = build_breakdowns(&trades, oos_split_date);
             ArenaStrategyRow {
                 strategy: meta.id.to_string(),
                 strategy_name: meta.name.to_string(),
                 category: meta.category.to_string(),
                 description: meta.description.to_string(),
-                extra_note: None,
+                extra_note: note.map(|s| s.to_string()),
                 round_trip_cost_pct: costs.round_trip_cost_pct,
                 total_signals: audit.total_signals,
                 filled_trades: audit.filled_trades,
@@ -1936,7 +2143,62 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_strategies_are_registered() {
-        assert_eq!(list_strategies().len(), 10);
+    fn all_fifteen_strategies_are_registered() {
+        assert_eq!(list_strategies().len(), 15);
+    }
+
+    #[test]
+    fn auction_gap_filter_only_triggers_matching_925_open_gaps() {
+        let mut sym_bars = HashMap::new();
+        // Gap = (9.70 / 10.0 - 1) = -3.0% -> inside [-6%, -1.5%], should trigger!
+        sym_bars.insert(
+            "300001.SZ".to_string(),
+            SymbolBars {
+                dates: vec![20260101, 20260102, 20260103],
+                hfq_open: vec![10.5, 9.7, 10.2],
+                hfq_close: vec![10.0, 10.1, 10.67],
+                unbuyable_open: vec![false, false, false],
+                one_word_ld: vec![false, false, false],
+            },
+        );
+        // Gap = (10.30 / 10.0 - 1) = +3.0% -> outside [-6%, -1.5%], should NOT trigger!
+        sym_bars.insert(
+            "300002.SZ".to_string(),
+            SymbolBars {
+                dates: vec![20260101, 20260102, 20260103],
+                hfq_open: vec![10.5, 10.3, 10.5],
+                hfq_close: vec![10.0, 10.4, 10.6],
+                unbuyable_open: vec![false, false, false],
+                one_word_ld: vec![false, false, false],
+            },
+        );
+        let signals = vec![
+            SignalRow {
+                signal_date: 20260101,
+                expected_entry_date: 20260102,
+                ts_code: "300001.SZ".to_string(),
+                cycle_state: "FERMENTATION".to_string(),
+                loss_regime: "MILD".to_string(),
+            },
+            SignalRow {
+                signal_date: 20260101,
+                expected_entry_date: 20260102,
+                ts_code: "300002.SZ".to_string(),
+                cycle_state: "FERMENTATION".to_string(),
+                loss_regime: "MILD".to_string(),
+            },
+        ];
+        let (trades, audit) = simulate_signals_ex(
+            &signals,
+            &sym_bars,
+            1,
+            BacktestCosts::default(),
+            10,
+            Some((-0.06, -0.015)),
+        );
+        assert_eq!(audit.total_signals, 1);
+        assert_eq!(audit.filled_trades, 1);
+        assert_eq!(trades.len(), 1);
+        assert!(trades[0].net_ret > 0.09);
     }
 }

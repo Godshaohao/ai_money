@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 #[derive(Debug, Clone)]
@@ -509,6 +511,454 @@ fn compute_cyq(raw: &[RawDailyBar], enriched: &[EnrichedDailyBar]) -> Option<Cyq
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AlphaBetaMetrics {
+    pub benchmark_code: String,
+    pub benchmark_name: String,
+    pub window_days: usize,
+    pub sample_days: usize,
+    pub alpha_ann_pct: f64,
+    pub beta: f64,
+    pub upside_beta: Option<f64>,
+    pub downside_beta: Option<f64>,
+    pub beta_asymmetry: Option<f64>,
+    pub ivol_ann_pct: f64,
+    pub info_ratio: Option<f64>,
+    pub r_squared: f64,
+    pub corr: f64,
+    pub lead_lag_score: Option<f64>,
+    pub style_label: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DailySignalEvent {
+    pub trade_date: i32,
+    pub price: f64,
+    pub code: &'static str,
+    pub short_tag: &'static str,
+    pub title: &'static str,
+    /// "critical" | "warn" | "good" | "info"
+    pub severity: &'static str,
+    /// "DIVERGENCE" | "STRUCTURE" | "MARGIN"
+    pub category: &'static str,
+    pub detail: String,
+}
+
+fn ols_slope_intercept(xs: &[f64], ys: &[f64]) -> Option<(f64, f64, f64)> {
+    let n = xs.len();
+    if n < 5 || n != ys.len() {
+        return None;
+    }
+    let nf = n as f64;
+    let mx = xs.iter().sum::<f64>() / nf;
+    let my = ys.iter().sum::<f64>() / nf;
+    let mut sxx = 0.0;
+    let mut syy = 0.0;
+    let mut sxy = 0.0;
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        let dy = ys[i] - my;
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    if sxx <= 1e-12 {
+        return None;
+    }
+    let beta = sxy / sxx;
+    let alpha = my - beta * mx;
+    let corr = if syy > 1e-12 {
+        (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    Some((beta, alpha, corr))
+}
+
+fn pearson_slice(xs: &[f64], ys: &[f64]) -> Option<f64> {
+    ols_slope_intercept(xs, ys).map(|(_, _, c)| c)
+}
+
+/// Rolling CAPM Alpha/Beta + Upside/Downside Beta + IVol + IR + Lead-Lag Attribution
+pub fn compute_capm_alpha_beta(
+    stock_rets: &[(i32, f64)],
+    bench_rets: &HashMap<i32, f64>,
+    benchmark_code: &str,
+    benchmark_name: &str,
+    window: usize,
+) -> Option<AlphaBetaMetrics> {
+    let mut aligned: Vec<(f64, f64)> = Vec::new();
+    for &(dt, rs) in stock_rets {
+        if rs.is_finite() {
+            if let Some(&rm) = bench_rets.get(&dt) {
+                if rm.is_finite() {
+                    aligned.push((rm, rs));
+                }
+            }
+        }
+    }
+    if aligned.len() < 20 {
+        return None;
+    }
+    let start = aligned.len().saturating_sub(window);
+    let sub = &aligned[start..];
+    let sample_days = sub.len();
+    let xs: Vec<f64> = sub.iter().map(|p| p.0).collect();
+    let ys: Vec<f64> = sub.iter().map(|p| p.1).collect();
+
+    let (beta, alpha_daily, corr) = ols_slope_intercept(&xs, &ys)?;
+    let r_squared = corr * corr;
+
+    // Residual standard deviation -> Annualized Idiosyncratic Volatility
+    let resid_var = sub
+        .iter()
+        .map(|&(rm, rs)| {
+            let eps = rs - (alpha_daily + beta * rm);
+            eps * eps
+        })
+        .sum::<f64>()
+        / ((sample_days.saturating_sub(2)).max(1) as f64);
+    let ivol_daily = resid_var.sqrt();
+    let ivol_ann = ivol_daily * (252.0_f64).sqrt();
+    let alpha_ann = alpha_daily * 252.0;
+    let info_ratio = if ivol_ann > 1e-6 {
+        Some(r2(alpha_ann / ivol_ann))
+    } else {
+        None
+    };
+
+    // Upside Beta (bench > 0) & Downside Beta (bench < 0)
+    let (up_x, up_y): (Vec<f64>, Vec<f64>) = sub.iter().copied().filter(|&(rm, _)| rm > 0.0).unzip();
+    let (dn_x, dn_y): (Vec<f64>, Vec<f64>) = sub.iter().copied().filter(|&(rm, _)| rm < 0.0).unzip();
+    let upside_beta = if up_x.len() >= 8 {
+        ols_slope_intercept(&up_x, &up_y).map(|(b, _, _)| r2(b))
+    } else {
+        None
+    };
+    let downside_beta = if dn_x.len() >= 8 {
+        ols_slope_intercept(&dn_x, &dn_y).map(|(b, _, _)| r2(b))
+    } else {
+        None
+    };
+    let beta_asymmetry = match (upside_beta, downside_beta) {
+        (Some(ub), Some(db)) => Some(r2(ub - db)),
+        _ => None,
+    };
+
+    // Lead-Lag score: Corr(R_stock[t-1], R_bench[t]) - Corr(R_stock[t], R_bench[t-1])
+    let lead_lag_score = if sample_days >= 15 {
+        let lead = pearson_slice(&ys[..sample_days - 1], &xs[1..]);
+        let lag = pearson_slice(&ys[1..], &xs[..sample_days - 1]);
+        match (lead, lag) {
+            (Some(a), Some(b)) => Some(r3(a - b)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let alpha_ann_pct = r2(alpha_ann * 100.0);
+    let beta_r = r2(beta);
+    let style_label = if alpha_ann_pct >= 20.0 && beta_asymmetry.map(|a| a >= 0.2).unwrap_or(false) {
+        "跟涨抗跌·强Alpha"
+    } else if alpha_ann_pct >= 15.0 && r_squared < 0.25 {
+        "独立主升·高Alpha"
+    } else if beta_r >= 1.3 && alpha_ann_pct >= 0.0 {
+        "高弹性Beta进攻"
+    } else if beta_asymmetry.map(|a| a <= -0.35).unwrap_or(false) && alpha_ann_pct < 0.0 {
+        "跟跌不跟涨·弱势"
+    } else if beta_r <= 0.7 {
+        "低波防御/弱相关"
+    } else if alpha_ann_pct <= -20.0 {
+        "负Alpha弱于基准"
+    } else {
+        "均衡跟随基准"
+    };
+
+    Some(AlphaBetaMetrics {
+        benchmark_code: benchmark_code.to_string(),
+        benchmark_name: benchmark_name.to_string(),
+        window_days: window,
+        sample_days,
+        alpha_ann_pct,
+        beta: beta_r,
+        upside_beta,
+        downside_beta,
+        beta_asymmetry,
+        ivol_ann_pct: r2(ivol_ann * 100.0),
+        info_ratio,
+        r_squared: r3(r_squared),
+        corr: r3(corr),
+        lead_lag_score,
+        style_label,
+    })
+}
+
+/// Strictly non-repainting daily divergence & major structural signal detector.
+/// Uses Left=5, Right=2 confirmed pivots: a pivot at index `p` is ONLY frozen once bar `p+2` has closed.
+pub fn detect_daily_divergences_and_major_signals(
+    bars: &[EnrichedDailyBar],
+    cyq: Option<&CyqSummary>,
+) -> Vec<DailySignalEvent> {
+    let n = bars.len();
+    if n < 25 {
+        return Vec::new();
+    }
+
+    let left = 5usize;
+    let right = 2usize;
+    let mut peak_indices: Vec<usize> = Vec::new();
+    let mut trough_indices: Vec<usize> = Vec::new();
+
+    for i in left..(n - right) {
+        let hi = bars[i].high;
+        let lo = bars[i].low;
+        let is_peak = (1..=left).all(|k| bars[i - k].high <= hi)
+            && (1..=right).all(|k| bars[i + k].high < hi);
+        let is_trough = (1..=left).all(|k| bars[i - k].low >= lo)
+            && (1..=right).all(|k| bars[i + k].low > lo);
+        if is_peak {
+            peak_indices.push(i);
+        }
+        if is_trough {
+            trough_indices.push(i);
+        }
+    }
+
+    let mut events: Vec<DailySignalEvent> = Vec::new();
+
+    // 1. Non-repainting Bearish Divergences across confirmed Peaks (spacing 7..=50 bars)
+    for w in peak_indices.windows(2) {
+        let (p1, p2) = (w[0], w[1]);
+        if p2 - p1 < 7 || p2 - p1 > 50 {
+            continue;
+        }
+        let b1 = &bars[p1];
+        let b2 = &bars[p2];
+        if b2.high <= b1.high * 1.01 {
+            continue;
+        }
+        let confirm_bar = &bars[p2 + right];
+        let mut div_kinds: Vec<&str> = Vec::new();
+
+        if let (Some(d1), Some(d2)) = (b1.macd_dif, b2.macd_dif) {
+            if d1 > 0.0 && d2 < d1 * 0.92 {
+                div_kinds.push("MACD顶背离");
+            }
+        }
+        if let (Some(r1), Some(r2v)) = (b1.rsi_12, b2.rsi_12) {
+            if r1 >= 62.0 && r2v < r1 - 3.5 {
+                div_kinds.push("RSI顶背离");
+            }
+        }
+        if let (Some(v1), Some(v2)) = (b1.vol_ma5, b2.vol_ma5) {
+            if v1 > 0.0 && v2 < v1 * 0.78 {
+                div_kinds.push("量价顶背离");
+            }
+        }
+        if !div_kinds.is_empty() {
+            let multi = div_kinds.len() >= 2;
+            events.push(DailySignalEvent {
+                trade_date: b2.trade_date,
+                price: b2.high,
+                code: if multi { "MULTI_BEAR_DIV" } else { "BEAR_DIV" },
+                short_tag: if multi { "重顶背" } else { "顶背" },
+                title: if multi { "多维共振顶背离警告" } else { "日线顶背离预警" },
+                severity: if multi { "critical" } else { "warn" },
+                category: "DIVERGENCE",
+                detail: format!(
+                    "波峰{}({:.2})→{}({:.2})新高但触发【{}】（于{}右窗确认，无未来函数）",
+                    b1.trade_date,
+                    b1.high,
+                    b2.trade_date,
+                    b2.high,
+                    div_kinds.join("+"),
+                    confirm_bar.trade_date
+                ),
+            });
+        }
+    }
+
+    // 2. Non-repainting Bullish Divergences across confirmed Troughs
+    for w in trough_indices.windows(2) {
+        let (t1, t2) = (w[0], w[1]);
+        if t2 - t1 < 7 || t2 - t1 > 50 {
+            continue;
+        }
+        let b1 = &bars[t1];
+        let b2 = &bars[t2];
+        if b2.low >= b1.low * 0.99 {
+            continue;
+        }
+        let confirm_bar = &bars[t2 + right];
+        let mut div_kinds: Vec<&str> = Vec::new();
+
+        if let (Some(d1), Some(d2)) = (b1.macd_dif, b2.macd_dif) {
+            if d1 < 0.0 && d2 > d1 * 0.90 {
+                div_kinds.push("MACD底背离");
+            }
+        }
+        if let (Some(r1), Some(r2v)) = (b1.rsi_12, b2.rsi_12) {
+            if r1 <= 38.0 && r2v > r1 + 3.5 {
+                div_kinds.push("RSI底背离");
+            }
+        }
+        if !div_kinds.is_empty() {
+            let multi = div_kinds.len() >= 2;
+            events.push(DailySignalEvent {
+                trade_date: b2.trade_date,
+                price: b2.low,
+                code: if multi { "MULTI_BULL_DIV" } else { "BULL_DIV" },
+                short_tag: if multi { "重底背" } else { "底背" },
+                title: if multi { "多维共振底背离信号" } else { "日线底背离观察" },
+                severity: "good",
+                category: "DIVERGENCE",
+                detail: format!(
+                    "波谷{}({:.2})→{}({:.2})新低但触发【{}】（于{}右窗确认，无未来函数）",
+                    b1.trade_date,
+                    b1.low,
+                    b2.trade_date,
+                    b2.low,
+                    div_kinds.join("+"),
+                    confirm_bar.trade_date
+                ),
+            });
+        }
+    }
+
+    // 3. Major Structural Signals on recent 25 bars (Climax Stall, Lifeline Break, Pocket Pivot)
+    let scan_start = n.saturating_sub(25).max(11);
+    let mut last_climax_idx: Option<usize> = None;
+    let mut last_break_idx: Option<usize> = None;
+    let mut last_pivot_idx: Option<usize> = None;
+
+    for i in scan_start..n {
+        let b = &bars[i];
+        let prev = &bars[i - 1];
+        let ret_d = b.ret_1d.unwrap_or_else(|| if prev.close > 0.0 { b.close / prev.close - 1.0 } else { 0.0 });
+        let v_mult20 = b.vol_ma20.map(|vm| if vm > 0.0 { (b.volume as f64) / vm } else { 0.0 }).unwrap_or(0.0);
+
+        // 3a. Climax Volume Stall / Distribution Top (天量滞涨)
+        let upper_shadow_ratio = if b.high > b.low {
+            (b.high - b.open.max(b.close)) / (b.high - b.low)
+        } else {
+            0.0
+        };
+        if b.ret_20d.unwrap_or(0.0) >= 0.22
+            && v_mult20 >= 2.3
+            && (b.close < b.open || upper_shadow_ratio >= 0.42)
+            && !b.is_limit_up
+            && last_climax_idx.map_or(true, |li| i - li >= 6)
+        {
+            last_climax_idx = Some(i);
+            events.push(DailySignalEvent {
+                trade_date: b.trade_date,
+                price: b.high,
+                code: "CLIMAX_STALL_TOP",
+                short_tag: "天量",
+                title: "高位天量滞涨/派发警告",
+                severity: "critical",
+                category: "STRUCTURE",
+                detail: format!(
+                    "20日已涨{:+.1}%，当日放量 {:.1}x(20日均量) 但收{}，警惕主力高位派发",
+                    b.ret_20d.unwrap_or(0.0) * 100.0,
+                    v_mult20,
+                    if b.close < b.open { "巨量阴线" } else { "长上影滞涨" }
+                ),
+            });
+        }
+
+        // 3b. Lifeline Volume Breakdown (MA20 / MA60)
+        let broke_ma20 = b.ma20.map(|m| prev.close >= m && b.close < m * 0.992).unwrap_or(false);
+        let broke_ma60 = b.ma60.map(|m| prev.close >= m && b.close < m * 0.992).unwrap_or(false);
+        if (broke_ma20 || broke_ma60)
+            && ret_d <= -0.032
+            && v_mult20 >= 1.35
+            && last_break_idx.map_or(true, |li| i - li >= 6)
+        {
+            last_break_idx = Some(i);
+            let line_lbl = if broke_ma60 { "MA60季线" } else { "MA20生命线" };
+            events.push(DailySignalEvent {
+                trade_date: b.trade_date,
+                price: b.close,
+                code: "LIFELINE_BREAK",
+                short_tag: "破位",
+                title: "放量跌破生命线警报",
+                severity: if broke_ma60 { "critical" } else { "warn" },
+                category: "STRUCTURE",
+                detail: format!(
+                    "单日大跌 {:+.2}%（量能 {:.1}x）放量跌破{}，短中期趋势走坏",
+                    ret_d * 100.0,
+                    v_mult20,
+                    line_lbl
+                ),
+            });
+        }
+
+        // 3c. Pocket Pivot Launch (口袋支点放量启动)
+        let max_dn_vol_10 = bars[i - 10..i]
+            .iter()
+            .filter(|x| x.close < x.open || x.ret_1d.unwrap_or(0.0) < 0.0)
+            .map(|x| x.volume)
+            .max()
+            .unwrap_or(0);
+        let above_ma10_20 = b.ma10.map(|m| b.close > m).unwrap_or(false)
+            && b.ma20.map(|m| b.close > m).unwrap_or(false);
+        let near_ma10 = b.ma10.map(|m| (b.low / m - 1.0).abs() <= 0.045 || prev.close <= m * 1.02).unwrap_or(false);
+        if ret_d >= 0.028
+            && above_ma10_20
+            && near_ma10
+            && max_dn_vol_10 > 0
+            && b.volume > max_dn_vol_10
+            && b.ret_20d.unwrap_or(0.0) <= 0.25
+            && last_pivot_idx.map_or(true, |li| i - li >= 8)
+        {
+            last_pivot_idx = Some(i);
+            events.push(DailySignalEvent {
+                trade_date: b.trade_date,
+                price: b.low,
+                code: "POCKET_PIVOT_LAUNCH",
+                short_tag: "支点",
+                title: "口袋支点放量启动信号",
+                severity: "good",
+                category: "STRUCTURE",
+                detail: format!(
+                    "当日涨 {:+.2}% 站稳MA10/MA20，成交量超越近10日最大阴线量（{:.1}x20日均量）",
+                    ret_d * 100.0,
+                    v_mult20
+                ),
+            });
+        }
+    }
+
+    // 4. Current CYQ extreme trap warning on latest bar
+    if let Some(c) = cyq {
+        if let Some(last) = bars.last() {
+            if c.winner_ratio_pct <= 12.0 && c.price_vs_avg_cost_pct <= -10.0 {
+                events.push(DailySignalEvent {
+                    trade_date: last.trade_date,
+                    price: last.close,
+                    code: "CYQ_DEEP_WATER_TRAP",
+                    short_tag: "深套",
+                    title: "筹码全员深套警告",
+                    severity: "warn",
+                    category: "STRUCTURE",
+                    detail: format!(
+                        "获利盘仅 {:.1}%，现价低于平均成本 {:.2} 达 {:.1}%，反抽上方筹码峰抛压沉重",
+                        c.winner_ratio_pct, c.avg_cost, c.price_vs_avg_cost_pct
+                    ),
+                });
+            }
+        }
+    }
+
+    events.sort_by_key(|e| e.trade_date);
+    if events.len() > 14 {
+        events = events[events.len() - 14..].to_vec();
+    }
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +1003,29 @@ mod tests {
         let sum_w: f64 = c.bins.iter().map(|b| b.weight_pct).sum();
         assert!((sum_w - 100.0).abs() < 2.0);
         assert!(c.conc_90_pct > 0.0 && c.conc_90_pct < 50.0);
+    }
+
+    #[test]
+    fn capm_alpha_beta_recovers_asymmetric_upside_downside_beta() {
+        let mut stock_rets = Vec::new();
+        let mut bench = HashMap::new();
+        for i in 0..80 {
+            let dt = 20260101 + i;
+            let rm = if i % 2 == 0 {
+                0.01 + ((i % 5) as f64) * 0.004
+            } else {
+                -0.01 - ((i % 5) as f64) * 0.004
+            };
+            // Synthetic asymmetric stock: 1.5x on up days, 0.5x on down days + 0.001 daily alpha
+            let rs = if rm > 0.0 { 1.5 * rm + 0.001 } else { 0.5 * rm + 0.001 };
+            bench.insert(dt, rm);
+            stock_rets.push((dt, rs));
+        }
+        let ab = compute_capm_alpha_beta(&stock_rets, &bench, "000300.SH", "沪深300", 60)
+            .expect("capm computed");
+        assert!(ab.alpha_ann_pct > 15.0);
+        assert!(ab.upside_beta.unwrap() > 1.4 && ab.upside_beta.unwrap() < 1.6);
+        assert!(ab.downside_beta.unwrap() > 0.4 && ab.downside_beta.unwrap() < 0.6);
+        assert!(ab.beta_asymmetry.unwrap() > 0.8);
     }
 }

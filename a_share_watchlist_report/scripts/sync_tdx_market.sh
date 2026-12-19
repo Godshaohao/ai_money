@@ -52,11 +52,15 @@ else
     --json
 fi
 
-echo "[sync_tdx_market] $(date '+%Y-%m-%d %H:%M:%S') Step 4/7: Syncing L1 standard layer (names, boards, members, daily_basic, limit_pool)..."
+echo "[sync_tdx_market] $(date '+%Y-%m-%d %H:%M:%S') Step 4/7: Syncing L1 standard layer (names, boards, members, daily_basic, limit_pool, margin)..."
 "$PYTHON_BIN" -m src.data.market_l1_sync \
   --db "$PROJECT_DIR/data/market.duckdb" \
   --tdx-raw-dir "$PROJECT_DIR/data/raw/tdx" \
   --json
+"$PYTHON_BIN" -m src.data.margin_sync \
+  --db "$PROJECT_DIR/data/market.duckdb" \
+  --stock-days 3 \
+  --json || echo "[sync_tdx_market] WARN: margin_sync failed (non-fatal), continuing..."
 
 echo "[sync_tdx_market] $(date '+%Y-%m-%d %H:%M:%S') Step 5/7: Updating L2 quantitative factor tables (incremental)..."
 "$PYTHON_BIN" -m src.data.market_l2_factors \

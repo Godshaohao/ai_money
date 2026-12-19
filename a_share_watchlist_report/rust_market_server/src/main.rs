@@ -1,9 +1,14 @@
+mod analog_knn;
 mod backtest;
 mod daily_tech;
 mod db;
+mod dragon_lifecycle;
 mod intraday;
+mod linkage;
 mod queries;
 mod radar;
+mod risk_signals;
+mod structure_5m;
 mod sync;
 
 use std::net::SocketAddr;
@@ -49,6 +54,8 @@ struct AppState {
     db_path: Arc<PathBuf>,
     sync_mgr: sync::SyncManager,
     radar: radar::RadarEngine,
+    analog: analog_knn::AnalogEngine,
+    dragon: dragon_lifecycle::DragonLifecycleEngine,
 }
 
 #[derive(Serialize)]
@@ -380,6 +387,101 @@ async fn radar_handler(
     run_blocking(move || engine.scan(&db, &p.pool, &custom_syms, p.limit)).await
 }
 
+async fn risk_signals_handler(
+    State(state): State<AppState>,
+) -> Result<Json<risk_signals::RiskSignalsResponse>, Response> {
+    let db = state.db_path.clone();
+    run_blocking(move || risk_signals::query_risk_signals(&db)).await
+}
+
+#[derive(Deserialize)]
+struct LinkageParams {
+    #[serde(default = "default_industry")]
+    board_type: String,
+    #[serde(default = "default_20")]
+    window: i32,
+}
+
+async fn linkage_handler(
+    State(state): State<AppState>,
+    Query(p): Query<LinkageParams>,
+) -> Result<Json<linkage::LinkageResponse>, Response> {
+    let db = state.db_path.clone();
+    let win = p.window.clamp(15, 60) as usize;
+    run_blocking(move || linkage::query_sector_linkage(&db, &p.board_type, win, false)).await
+}
+
+#[derive(Deserialize)]
+struct StructureParams {
+    #[serde(default = "default_m5")]
+    period: String,
+    #[serde(default = "default_320")]
+    count: usize,
+}
+
+fn default_m5() -> String {
+    "m5".to_string()
+}
+
+fn default_320() -> usize {
+    320
+}
+
+async fn structure_5m_handler(
+    State(state): State<AppState>,
+    AxumPath(query): AxumPath<String>,
+    Query(p): Query<StructureParams>,
+) -> Result<Json<structure_5m::Structure5mResponse>, Response> {
+    let db = state.db_path.clone();
+    run_blocking(move || structure_5m::query_structure_5m(&db, &query, &p.period, p.count)).await
+}
+
+#[derive(Deserialize)]
+struct AnalogParams {
+    #[serde(default = "default_50")]
+    k: usize,
+}
+
+fn default_50() -> usize {
+    50
+}
+
+async fn analog_handler(
+    State(state): State<AppState>,
+    AxumPath(query): AxumPath<String>,
+    Query(p): Query<AnalogParams>,
+) -> Result<Json<analog_knn::AnalogForecastResponse>, Response> {
+    let db = state.db_path.clone();
+    let engine = state.analog.clone();
+    run_blocking(move || engine.query_analog(&db, &query, p.k)).await
+}
+
+#[derive(Deserialize)]
+struct DragonRadarParams {
+    date: Option<String>,
+    #[serde(default = "default_40_u")]
+    k: usize,
+    #[serde(default = "default_35_u")]
+    limit: usize,
+}
+
+fn default_40_u() -> usize {
+    40
+}
+
+fn default_35_u() -> usize {
+    35
+}
+
+async fn dragon_radar_handler(
+    State(state): State<AppState>,
+    Query(p): Query<DragonRadarParams>,
+) -> Result<Json<dragon_lifecycle::DragonLifecycleResponse>, Response> {
+    let db = state.db_path.clone();
+    let engine = state.dragon.clone();
+    run_blocking(move || engine.query_radar(&db, p.date.as_deref(), p.k, p.limit)).await
+}
+
 async fn sync_status_handler(
     State(state): State<AppState>,
 ) -> Json<sync::SyncStatusResponse> {
@@ -432,6 +534,8 @@ async fn main() {
         db_path: Arc::new(db_path),
         sync_mgr: sync::SyncManager::new(sync_script),
         radar: radar::RadarEngine::default(),
+        analog: analog_knn::AnalogEngine::default(),
+        dragon: dragon_lifecycle::DragonLifecycleEngine::default(),
     };
 
     let cors = CorsLayer::new()
@@ -446,9 +550,14 @@ async fn main() {
         .route("/api/market/loss-effect", get(loss_effect_handler))
         .route("/api/market/boards", get(boards_handler))
         .route("/api/market/leaders", get(leaders_handler))
+        .route("/api/market/dragon-radar", get(dragon_radar_handler))
         .route("/api/market/stock/{query}", get(stock_handler))
         .route("/api/market/intraday/{query}", get(intraday_handler))
+        .route("/api/market/structure/{query}", get(structure_5m_handler))
+        .route("/api/market/analog/{query}", get(analog_handler))
         .route("/api/market/radar", get(radar_handler))
+        .route("/api/market/risk-signals", get(risk_signals_handler))
+        .route("/api/market/linkage", get(linkage_handler))
         .route("/api/market/scan", get(scan_handler))
         .route("/api/market/backtest/strategies", get(backtest_strategies_handler))
         .route("/api/market/backtest/compare", get(backtest_compare_handler))

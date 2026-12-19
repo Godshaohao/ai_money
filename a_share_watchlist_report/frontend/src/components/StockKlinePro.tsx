@@ -9,7 +9,7 @@ import {
   type SeriesMarker,
   type Time
 } from "lightweight-charts";
-import type { CyqSummary, EnrichedDailyBar } from "../marketApi";
+import type { CyqSummary, DailySignalEvent, EnrichedDailyBar } from "../marketApi";
 
 type SubInd = "volume" | "macd" | "kdj" | "rsi";
 
@@ -76,11 +76,13 @@ function CyqFlamePanel({ cyq, lastClose }: { cyq: CyqSummary; lastClose: number 
 export function StockKlinePro({
   bars,
   cyq,
+  majorSignals,
   days,
   onChangeDays
 }: {
   bars: EnrichedDailyBar[];
   cyq?: CyqSummary | null;
+  majorSignals?: DailySignalEvent[];
   days: number;
   onChangeDays?: (nextDays: number) => void;
 }) {
@@ -219,7 +221,29 @@ export function StockKlinePro({
           markers.push({ time: t, position: "belowBar", color: "#43bfc1", shape: "arrowUp", text: "突" });
         }
       }
+      if (majorSignals && majorSignals.length > 0) {
+        const validDates = new Set(bars.map((b) => b.trade_date));
+        for (const sig of majorSignals) {
+          if (!validDates.has(sig.trade_date)) continue;
+          const t = toIsoDate(sig.trade_date) as Time;
+          const isGood = sig.severity === "good";
+          const color =
+            sig.severity === "critical"
+              ? "#c084fc"
+              : sig.severity === "warn"
+                ? "#f59e0b"
+                : "#38bdf8";
+          markers.push({
+            time: t,
+            position: isGood ? "belowBar" : "aboveBar",
+            color,
+            shape: isGood ? "arrowUp" : "arrowDown",
+            text: sig.short_tag
+          });
+        }
+      }
       if (markers.length > 0) {
+        markers.sort((a, b) => String(a.time).localeCompare(String(b.time)));
         createSeriesMarkers(candle, markers);
       }
     }
@@ -313,7 +337,7 @@ export function StockKlinePro({
       mainChart.remove();
       subChart.remove();
     };
-  }, [bars, showMa, showBoll, showMarkers, subInd, barByIso]);
+  }, [bars, showMa, showBoll, showMarkers, subInd, barByIso, majorSignals]);
 
   return (
     <div className="mk-kline-pro">

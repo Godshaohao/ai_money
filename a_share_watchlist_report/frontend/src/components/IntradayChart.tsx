@@ -643,9 +643,94 @@ export function IntradayChart({
       <div className="mk-chart-legend">
         <span><i className="dot dot--white" /> 分时价</span>
         <span><i className="dot dot--amber" /> VWAP均价 / POC线</span>
-        <span><i className="dot dot--coral" /> 承/突/吸/封:多头观察点 · 冲:急拉</span>
+        <span><i className="dot dot--coral" /> 承/突/强/蓄/吸/封:多头观察点 · 冲:急拉</span>
         <span><i className="dot dot--blue" /> 抛/阻/破/弱/炸:高抛与风险观察点</span>
       </div>
+
+      {/* Real-Time Microstructure Probability Forecast (V3.5) */}
+      {data.forecast && !compact ? (() => {
+        const fc = data.forecast;
+        const regimeTone =
+          fc.intraday_regime === "STRONG_TREND_SURGE" || fc.intraday_regime === "HIGH_TIGHT_ACCUM"
+            ? "good"
+            : fc.intraday_regime === "DISTRIBUTION_FADE"
+              ? "bad"
+              : "info";
+        return (
+          <div className="mk-forecast-panel">
+            <div className="mk-forecast-head">
+              <div className="mk-strat-head__title">
+                <strong>实时概率预测与盘口微结构</strong>
+                <span className={`mk-pill mk-pill--${regimeTone}`}>{fc.intraday_regime_cn}</span>
+                <span className="mk-badge mk-badge--cyan">在线因果·条件概率</span>
+              </div>
+              <div className="mk-forecast-micro mk-mono">
+                {fc.microprice != null ? (
+                  <span>
+                    Stoikov微价 <strong>{fc.microprice.toFixed(3)}</strong>
+                    {fc.microprice_bias_bps != null ? (
+                      <em className={fc.microprice_bias_bps >= 0 ? "mk-up" : "mk-down"}>
+                        {" "}({fc.microprice_bias_bps >= 0 ? "+" : ""}{fc.microprice_bias_bps.toFixed(1)}bp)
+                      </em>
+                    ) : null}
+                  </span>
+                ) : null}
+                {fc.weighted_book_imbalance_pct != null ? (
+                  <span>
+                    五档加权委比{" "}
+                    <strong className={fc.weighted_book_imbalance_pct >= 0 ? "mk-up" : "mk-down"}>
+                      {fc.weighted_book_imbalance_pct >= 0 ? "+" : ""}
+                      {fc.weighted_book_imbalance_pct.toFixed(1)}%
+                    </strong>
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="mk-forecast-gauges">
+              <div className="mk-gauge">
+                <div className="mk-gauge__top">
+                  <span>未来30m~收盘延续走强 P(Up)</span>
+                  <strong className="mk-mono mk-up">{fc.prob_continue_up_pct.toFixed(1)}%</strong>
+                </div>
+                <div className="mk-gauge__track">
+                  <div className="mk-gauge__fill mk-gauge__fill--up" style={{ width: `${Math.min(100, Math.max(0, fc.prob_continue_up_pct))}%` }} />
+                </div>
+              </div>
+
+              <div className="mk-gauge">
+                <div className="mk-gauge__top">
+                  <span>盘中冲板/封板条件概率 P(LimitUp)</span>
+                  <strong className="mk-mono mk-gold">{fc.prob_limit_up_pct.toFixed(1)}%</strong>
+                </div>
+                <div className="mk-gauge__track">
+                  <div className="mk-gauge__fill mk-gauge__fill--gold" style={{ width: `${Math.min(100, Math.max(0, fc.prob_limit_up_pct))}%` }} />
+                </div>
+              </div>
+
+              <div className="mk-gauge">
+                <div className="mk-gauge__top">
+                  <span>冲高回落/派发风险 P(Fade)</span>
+                  <strong className="mk-mono mk-down">{fc.prob_fade_risk_pct.toFixed(1)}%</strong>
+                </div>
+                <div className="mk-gauge__track">
+                  <div className="mk-gauge__fill mk-gauge__fill--down" style={{ width: `${Math.min(100, Math.max(0, fc.prob_fade_risk_pct))}%` }} />
+                </div>
+              </div>
+            </div>
+
+            {fc.drivers.length > 0 ? (
+              <div className="mk-forecast-drivers">
+                {fc.drivers.map((d, idx) => (
+                  <span key={idx} className="mk-driver-chip">{d}</span>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="mk-micro-foot">{fc.forecast_note}</div>
+          </div>
+        );
+      })() : null}
 
       {/* Pro V2 Microstructure Diagnostic Panel */}
       {ms ? (
@@ -795,10 +880,18 @@ export function IntradayChart({
               <span>振幅 {strat.intraday_amp_pct.toFixed(2)}% ({strat.t0_feasible ? "具备做T波动空间" : "振幅偏窄·慎做T"})</span>
               <span>多/空信号 {strat.long_signal_count}/{strat.short_signal_count}</span>
               {strat.signals.length > 0 ? (
-                <span>
-                  至收盘正向 {strat.favorable_count}/{strat.signals.length} (
-                  {Math.round((strat.favorable_count / strat.signals.length) * 100)}%)
-                </span>
+                <>
+                  {strat.favorable_30m_count != null ? (
+                    <span>
+                      30分正向 {strat.favorable_30m_count}/{strat.signals.length} (
+                      {Math.round((strat.favorable_30m_count / strat.signals.length) * 100)}%)
+                    </span>
+                  ) : null}
+                  <span>
+                    至收盘正向 {strat.favorable_count}/{strat.signals.length} (
+                    {Math.round((strat.favorable_count / strat.signals.length) * 100)}%)
+                  </span>
+                </>
               ) : null}
             </div>
           </div>
@@ -853,9 +946,16 @@ export function IntradayChart({
                       ) : null}
                     </span>
                     <span className="mk-strat-row__reason">{sig.reason}</span>
-                    <span className={`mk-mono mk-strat-row__eval ${sig.is_favorable_to_close ? "mk-up" : "mk-down"}`}>
-                      →收盘 {sig.eval_to_close_pct >= 0 ? "+" : ""}{sig.eval_to_close_pct.toFixed(2)}%
-                      <small>{sig.is_favorable_to_close ? " 正向" : " 逆向"}</small>
+                    <span className="mk-mono mk-strat-row__eval">
+                      <span className={sig.is_favorable_to_close ? "mk-up" : "mk-down"}>
+                        →收盘 {sig.eval_to_close_pct >= 0 ? "+" : ""}{sig.eval_to_close_pct.toFixed(2)}%
+                        <small>{sig.is_favorable_to_close ? " 正向" : " 逆向"}</small>
+                      </span>
+                      {sig.eval_30m_pct != null && sig.mfe_pct != null ? (
+                        <small className="mk-muted" style={{ display: "block", fontSize: 10 }}>
+                          30m {sig.eval_30m_pct >= 0 ? "+" : ""}{sig.eval_30m_pct.toFixed(2)}% · MFE +{sig.mfe_pct.toFixed(2)}%
+                        </small>
+                      ) : null}
                     </span>
                   </button>
                 );

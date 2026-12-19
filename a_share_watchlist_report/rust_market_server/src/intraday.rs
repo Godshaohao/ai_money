@@ -127,8 +127,11 @@ pub struct StrategySignal {
     pub short_tag: &'static str,
     pub reason: String,
     pub invalidation_price: Option<f64>,
-    /// Post-hoc evaluation ONLY (from trigger price to latest/close price); never alters signal generation.
+    /// Post-hoc evaluation ONLY (never alters signal generation)
+    pub eval_30m_pct: f64,
+    pub mfe_pct: f64,
     pub eval_to_close_pct: f64,
+    pub is_favorable_30m: bool,
     pub is_favorable_to_close: bool,
 }
 
@@ -140,6 +143,7 @@ pub struct StrategySummary {
     pub long_signal_count: usize,
     pub short_signal_count: usize,
     pub favorable_count: usize,
+    pub favorable_30m_count: usize,
     pub intraday_amp_pct: f64,
     pub t0_cost_threshold_pct: f64,
     pub t0_feasible: bool,
@@ -148,6 +152,21 @@ pub struct StrategySummary {
     pub simulated_t0_pair_desc: Option<String>,
     pub signals: Vec<StrategySignal>,
     pub causal_note: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RealtimeForecast {
+    /// "STRONG_TREND_SURGE" | "HIGH_TIGHT_ACCUM" | "MEAN_REVERT_RANGE" | "DISTRIBUTION_FADE"
+    pub intraday_regime: &'static str,
+    pub intraday_regime_cn: &'static str,
+    pub microprice: Option<f64>,
+    pub microprice_bias_bps: Option<f64>,
+    pub weighted_book_imbalance_pct: Option<f64>,
+    pub prob_continue_up_pct: f64,
+    pub prob_limit_up_pct: f64,
+    pub prob_fade_risk_pct: f64,
+    pub drivers: Vec<String>,
+    pub forecast_note: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +190,7 @@ pub struct IntradayResponse {
     pub order_book: Option<OrderBookSnapshot>,
     pub daily_levels: Option<DailyContextLevels>,
     pub strategy: StrategySummary,
+    pub forecast: RealtimeForecast,
 }
 
 fn round_n(v: f64, digits: i32) -> f64 {
@@ -831,6 +851,7 @@ pub fn compute_causal_intraday_strategies(
             long_signal_count: 0,
             short_signal_count: 0,
             favorable_count: 0,
+            favorable_30m_count: 0,
             intraday_amp_pct: 0.0,
             t0_cost_threshold_pct: T0_COST_PCT,
             t0_feasible: false,
@@ -841,6 +862,31 @@ pub fn compute_causal_intraday_strategies(
             causal_note: CAUSAL_NOTE,
         };
     }
+
+    let mk_sig = |index: usize,
+                  time: String,
+                  price: f64,
+                  strategy_id: &'static str,
+                  strategy_name: &'static str,
+                  direction: &'static str,
+                  short_tag: &'static str,
+                  reason: String,
+                  invalidation_price: Option<f64>| StrategySignal {
+        index,
+        time,
+        price,
+        strategy_id,
+        strategy_name,
+        direction,
+        short_tag,
+        reason,
+        invalidation_price,
+        eval_30m_pct: 0.0,
+        mfe_pct: 0.0,
+        eval_to_close_pct: 0.0,
+        is_favorable_30m: false,
+        is_favorable_to_close: false,
+    };
 
     let base_prev = if prev_close > 0.0 { prev_close } else { points[0].price };
     let mut signals: Vec<StrategySignal> = Vec::new();
@@ -854,6 +900,11 @@ pub fn compute_causal_intraday_strategies(
     let daily_winner_low = daily_levels
         .and_then(|d| d.cyq_winner_pct)
         .map(|w| w < 15.0)
+        .unwrap_or(false);
+    let daily_uptrend = daily_levels
+        .map(|d| {
+            d.ma5.zip(d.ma20).map(|(m5, m20)| m5 > m20 && d.prev_close > m20).unwrap_or(false)
+        })
         .unwrap_or(false);
 
     // Causal state variables updated strictly monotonically at each bar i
@@ -870,6 +921,9 @@ pub fn compute_causal_intraday_strategies(
     let mut orb_breakdown_emitted = false;
     let mut ever_above_vwap_bars = 0usize;
     let mut consec_below_vwap = 0usize;
+    let mut consec_above_vwap_strong = 0usize;
+    let mut run_vol_sum = 0.0_f64;
+    let mut run_vol_cnt = 0usize;
     let mut ever_underwater_deep = false;
     let mut ever_hit_limit_up = false;
     let mut currently_at_limit_up = false;
@@ -887,6 +941,7 @@ pub fn compute_causal_intraday_strategies(
     let mut last_emit_cyq_res: Option<usize> = None;
     let mut last_emit_cyq_sup: Option<usize> = None;
     let mut last_emit_limit_evt: Option<usize> = None;
+    let mut high_tight_emitted = false;
 
     let min_gap = 20usize;
     let dev_hi_th = if is_index { 0.007 } else { 0.022 };
@@ -927,11 +982,26 @@ pub fn compute_causal_intraday_strategies(
             orb_low = Some(orb_low.map_or(price, |l| l.min(price)));
         }
 
+        if i > 0 {
+            run_vol_sum += vol;
+            run_vol_cnt += 1;
+        }
+        let run_avg_vol = if run_vol_cnt > 0 {
+            (run_vol_sum / (run_vol_cnt as f64)).max(1.0)
+        } else {
+            vol.max(1.0)
+        };
+
         if price >= vwap - 1e-9 {
             ever_above_vwap_bars += 1;
             consec_below_vwap = 0;
         } else {
             consec_below_vwap += 1;
+        }
+        if price >= vwap * 1.012 {
+            consec_above_vwap_strong += 1;
+        } else {
+            consec_above_vwap_strong = 0;
         }
         let pct_from_prev = if base_prev > 0.0 {
             (price / base_prev - 1.0) * 100.0
@@ -940,6 +1010,57 @@ pub fn compute_causal_intraday_strategies(
         };
         if pct_from_prev <= -1.2 {
             ever_underwater_deep = true;
+        }
+
+        // Causal High-Tight Quiet Consolidation detector (High-Tight Flag / 蓄势中继):
+        // Prevents false mean-reversion sell spam on strong trend days (e.g. 000818 10:40-13:25)!
+        let recent_10m_vol_ratio = if i >= 10 {
+            let s10: f64 = points[i - 9..=i].iter().map(|x| x.volume_lots.max(0) as f64).sum();
+            (s10 / 10.0) / run_avg_vol
+        } else {
+            1.0
+        };
+        let impulse_hi_pct = if base_prev > 0.0 {
+            (run_day_high / base_prev - 1.0) * 100.0
+        } else {
+            0.0
+        };
+        let pb_from_run_hi = if run_day_high > 0.0 {
+            price / run_day_high - 1.0
+        } else {
+            0.0
+        };
+        let in_high_tight_flag = !is_index
+            && consec_above_vwap_strong >= 8
+            && impulse_hi_pct >= 3.2
+            && pb_from_run_hi >= -0.036
+            && recent_10m_vol_ratio <= 0.65
+            && pct_from_prev >= 1.5;
+
+        if in_high_tight_flag
+            && !high_tight_emitted
+            && consec_above_vwap_strong >= 14
+            && recent_10m_vol_ratio <= 0.50
+            && p.time.as_str() >= "10:15"
+            && p.time.as_str() <= "14:25"
+        {
+            high_tight_emitted = true;
+            signals.push(mk_sig(
+                i,
+                p.time.clone(),
+                price,
+                "HIGH_TIGHT_FLAG",
+                "高位缩量蓄势中继",
+                "LONG_WATCH",
+                "蓄",
+                format!(
+                    "脉冲拉升后连续 {} 分钟稳居均价上方且量能萎缩至 {:.2}x 均量（回撤 {:.2}%），属强势蓄势平台，防高抛卖飞、观察二波突破",
+                    consec_above_vwap_strong,
+                    recent_10m_vol_ratio,
+                    pb_from_run_hi * 100.0
+                ),
+                Some(round_n(vwap.max(run_day_high * 0.965), 2)),
+            ));
         }
 
         // Confirm causal local swing low at i-2 (uses only i-4..=i, strictly causal!)
@@ -1001,7 +1122,7 @@ pub fn compute_causal_intraday_strategies(
                                 vol_ratio_trail
                             ),
                             invalidation_price: Some(round_n(vwap, 2)),
-                            eval_to_close_pct: 0.0,
+                            eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                             is_favorable_to_close: false,
                         });
                     }
@@ -1027,7 +1148,7 @@ pub fn compute_causal_intraday_strategies(
                                 (price / lu - 1.0) * 100.0
                             ),
                             invalidation_price: Some(round_n(vwap, 2)),
-                            eval_to_close_pct: 0.0,
+                            eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                             is_favorable_to_close: false,
                         });
                     }
@@ -1067,7 +1188,7 @@ pub fn compute_causal_intraday_strategies(
                             oh, vol_ratio_trail, pct_from_prev
                         ),
                         invalidation_price: Some(round_n(vwap.min(oh), 2)),
-                        eval_to_close_pct: 0.0,
+                        eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                         is_favorable_to_close: false,
                     });
                     continue;
@@ -1092,7 +1213,7 @@ pub fn compute_causal_intraday_strategies(
                             ol, vwap, vol_ratio_trail
                         ),
                         invalidation_price: Some(round_n(vwap, 2)),
-                        eval_to_close_pct: 0.0,
+                        eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                         is_favorable_to_close: false,
                     });
                     continue;
@@ -1101,8 +1222,12 @@ pub fn compute_causal_intraday_strategies(
         }
 
         // S5: Cross-Timeframe CYQ Upper Resistance + Intraday Overextension
+        // Gated against quiet high-tight trend consolidation & strong daily uptrend without climax volume!
         if let Some(res_px) = cyq_res {
+            let vol_climax_reject = vol / run_avg_vol >= 1.4 || vol_ratio_trail >= 1.6;
+            let allow_cyq_sell = !in_high_tight_flag && (!daily_uptrend || vol_climax_reject);
             if !is_index
+                && allow_cyq_sell
                 && res_px > base_prev * 0.99
                 && pct_from_prev < 8.0
                 && last_emit_cyq_res.map_or(true, |li| i - li >= 55)
@@ -1113,31 +1238,33 @@ pub fn compute_causal_intraday_strategies(
                 if near_cyq_res && stretched && price < prev_p && (cvd_5m <= 0 || hist < macd_hists[i - 1]) {
                     last_emit_cyq_res = Some(i);
                     last_emit_t0_sell = Some(i);
-                    signals.push(StrategySignal {
-                        index: i,
-                        time: p.time.clone(),
+                    signals.push(mk_sig(
+                        i,
+                        p.time.clone(),
                         price,
-                        strategy_id: "CYQ_RESIST_TRAP",
-                        strategy_name: "CYQ套牢峰共振遇阻",
-                        direction: "T0_SELL",
-                        short_tag: "阻",
-                        reason: format!(
-                            "分时急拉至 {:.2} 逼近日线CYQ核心套牢峰 {:.2}，且高于均价 {:+.2}% 出现回落，解套抛压共振",
+                        "CYQ_RESIST_TRAP",
+                        "CYQ套牢峰共振遇阻",
+                        "T0_SELL",
+                        "阻",
+                        format!(
+                            "分时放量急拉至 {:.2} 逼近日线CYQ核心套牢峰 {:.2}，且高于均价 {:+.2}% 遇阻回落，解套抛压共振",
                             recent_hi,
                             res_px,
                             dev_vwap * 100.0
                         ),
-                        invalidation_price: Some(round_n(res_px * 1.015, 2)),
-                        eval_to_close_pct: 0.0,
-                        is_favorable_to_close: false,
-                    });
+                        Some(round_n(res_px * 1.015, 2)),
+                    ));
                     continue;
                 }
             }
         }
 
         // S3a: VWAP +2σ Overextension / Bull-Trap Take-Profit (T0 High Sell)
+        // Strictly suppressed during quiet high-tight consolidation unless real heavy-volume climax rejection!
+        let heavy_sell_vol = vol / run_avg_vol >= 1.35 || vol_ratio_trail >= 1.65;
+        let allow_t0_sell = !in_high_tight_flag && (!daily_uptrend || heavy_sell_vol);
         if !currently_at_limit_up
+            && allow_t0_sell
             && pct_from_prev < (if is_index { 2.5 } else { 7.2 })
             && last_emit_t0_sell.map_or(true, |li| i - li >= min_gap)
         {
@@ -1145,27 +1272,26 @@ pub fn compute_causal_intraday_strategies(
                 let d = if x.avg_price > 0.0 { x.price / x.avg_price - 1.0 } else { 0.0 };
                 (x.price >= x.vwap_upper_2 && d >= dev_hi_th * 0.7) || d >= dev_hi_th
             });
-            let momentum_fading = price < prev_p && (hist < macd_hists[i - 1] || cvd_5m < 0);
+            let recent_peak = points[i - 3..=i].iter().map(|x| x.price).fold(f64::NEG_INFINITY, f64::max);
+            let meaningful_pullback = recent_peak > 0.0 && (price / recent_peak - 1.0) <= -0.004;
+            let momentum_fading = price < prev_p && meaningful_pullback && (hist < macd_hists[i - 1] || cvd_5m < 0);
             if touched_hi_band && momentum_fading {
                 last_emit_t0_sell = Some(i);
-                let recent_peak = points[i - 3..=i].iter().map(|x| x.price).fold(f64::NEG_INFINITY, f64::max);
-                signals.push(StrategySignal {
-                    index: i,
-                    time: p.time.clone(),
+                signals.push(mk_sig(
+                    i,
+                    p.time.clone(),
                     price,
-                    strategy_id: "BIAS_DIV_T0_SELL",
-                    strategy_name: "均价超买/背离高抛",
-                    direction: "T0_SELL",
-                    short_tag: "抛",
-                    reason: format!(
-                        "短线急拉触及+2σ极值带（高点 {:.2}，偏离均价 {:+.2}%），分时动能/净量转弱，底仓高抛观察点",
+                    "BIAS_DIV_T0_SELL",
+                    "均价超买/背离高抛",
+                    "T0_SELL",
+                    "抛",
+                    format!(
+                        "短线急拉触及+2σ极值带（高点 {:.2}，偏离均价 {:+.2}%），放量滞涨/净量转弱，底仓高抛观察点",
                         recent_peak,
                         dev_vwap * 100.0
                     ),
-                    invalidation_price: Some(round_n(recent_peak * 1.005, 2)),
-                    eval_to_close_pct: 0.0,
-                    is_favorable_to_close: false,
-                });
+                    Some(round_n(recent_peak * 1.005, 2)),
+                ));
                 continue;
             }
         }
@@ -1197,7 +1323,7 @@ pub fn compute_causal_intraday_strategies(
                         vwap, vol_ratio_trail
                     ),
                     invalidation_price: Some(round_n(vwap * 0.992, 2)),
-                    eval_to_close_pct: 0.0,
+                    eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                     is_favorable_to_close: false,
                 });
                 continue;
@@ -1228,7 +1354,7 @@ pub fn compute_causal_intraday_strategies(
                     vwap, vol_ratio_trail
                 ),
                 invalidation_price: Some(round_n(base_prev.min(vwap), 2)),
-                eval_to_close_pct: 0.0,
+                eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                 is_favorable_to_close: false,
             });
             continue;
@@ -1257,7 +1383,7 @@ pub fn compute_causal_intraday_strategies(
                     vwap
                 ),
                 invalidation_price: Some(round_n(vwap * 1.005, 2)),
-                eval_to_close_pct: 0.0,
+                eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                 is_favorable_to_close: false,
             });
             continue;
@@ -1302,7 +1428,7 @@ pub fn compute_causal_intraday_strategies(
                         recent_lo
                     ),
                     invalidation_price: Some(round_n(recent_lo * 0.995, 2)),
-                    eval_to_close_pct: 0.0,
+                    eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                     is_favorable_to_close: false,
                 });
                 continue;
@@ -1343,7 +1469,7 @@ pub fn compute_causal_intraday_strategies(
                             sup_name, sup_px
                         ),
                         invalidation_price: Some(round_n(sup_px * 0.985, 2)),
-                        eval_to_close_pct: 0.0,
+                        eval_30m_pct: 0.0, mfe_pct: 0.0, eval_to_close_pct: 0.0, is_favorable_30m: false,
                         is_favorable_to_close: false,
                     });
                 }
@@ -1361,6 +1487,7 @@ pub fn compute_causal_intraday_strategies(
     let mut long_signal_count = 0usize;
     let mut short_signal_count = 0usize;
     let mut favorable_count = 0usize;
+    let mut favorable_30m_count = 0usize;
 
     for sig in &mut signals {
         let eval_pct = if sig.price > 0.0 {
@@ -1368,7 +1495,25 @@ pub fn compute_causal_intraday_strategies(
         } else {
             0.0
         };
+        let idx_30 = (sig.index + 30).min(n - 1);
+        let eval_30m = if sig.price > 0.0 {
+            round_n((points[idx_30].price / sig.price - 1.0) * 100.0, 2)
+        } else {
+            0.0
+        };
         let is_long = sig.direction == "LONG_WATCH" || sig.direction == "T0_BUY";
+        let mfe = if sig.price > 0.0 {
+            let fwd = &points[sig.index..n];
+            if is_long {
+                let mx = fwd.iter().map(|x| x.price).fold(sig.price, f64::max);
+                round_n((mx / sig.price - 1.0) * 100.0, 2)
+            } else {
+                let mn = fwd.iter().map(|x| x.price).fold(sig.price, f64::min);
+                round_n((sig.price / mn - 1.0) * 100.0, 2)
+            }
+        } else {
+            0.0
+        };
         if is_long {
             long_signal_count += 1;
         } else {
@@ -1382,10 +1527,23 @@ pub fn compute_causal_intraday_strategies(
         } else {
             eval_pct < 0.0
         };
+        let fav_30m = if is_seal {
+            eval_30m >= -0.05
+        } else if is_long {
+            eval_30m > 0.0 || mfe >= 1.0
+        } else {
+            eval_30m < 0.0 || mfe >= 1.0
+        };
         if fav {
             favorable_count += 1;
         }
+        if fav_30m {
+            favorable_30m_count += 1;
+        }
+        sig.eval_30m_pct = eval_30m;
+        sig.mfe_pct = mfe;
         sig.eval_to_close_pct = eval_pct;
+        sig.is_favorable_30m = fav_30m;
         sig.is_favorable_to_close = fav;
     }
 
@@ -1432,6 +1590,7 @@ pub fn compute_causal_intraday_strategies(
         long_signal_count,
         short_signal_count,
         favorable_count,
+        favorable_30m_count,
         intraday_amp_pct,
         t0_cost_threshold_pct: T0_COST_PCT,
         t0_feasible: intraday_amp_pct >= 2.5,
@@ -1440,6 +1599,247 @@ pub fn compute_causal_intraday_strategies(
         simulated_t0_pair_desc: sim_desc,
         signals,
         causal_note: CAUSAL_NOTE,
+    }
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Real-time causal probability forecast combining Stoikov Microprice, 5-level weighted book imbalance,
+/// online intraday regime classification (Trend / High-Tight Accum / Range / Distribution),
+/// VWAP/CVD momentum, and pre-open daily CYQ/MA context.
+pub fn compute_realtime_forecast(
+    points: &[IntradayPoint],
+    micro: &IntradayMicrostructure,
+    ob: Option<&OrderBookSnapshot>,
+    daily: Option<&DailyContextLevels>,
+    prev_close: f64,
+    is_index: bool,
+) -> RealtimeForecast {
+    const FORECAST_NOTE: &str =
+        "实时概率预测函数融合 Stoikov 微价格、5档加权盘口失衡、分时均价/CVD动能与盘前日线CYQ语境，输出条件概率估计（非确定性价格点位保证，请结合下方历史相似K-NN扇形带交叉印证）。";
+
+    if points.is_empty() {
+        return RealtimeForecast {
+            intraday_regime: "MEAN_REVERT_RANGE",
+            intraday_regime_cn: "数据不足",
+            microprice: None,
+            microprice_bias_bps: None,
+            weighted_book_imbalance_pct: None,
+            prob_continue_up_pct: 50.0,
+            prob_limit_up_pct: 0.0,
+            prob_fade_risk_pct: 50.0,
+            drivers: Vec::new(),
+            forecast_note: FORECAST_NOTE,
+        };
+    }
+
+    let n = points.len();
+    let last = &points[n - 1];
+    let base_prev = if prev_close > 0.0 { prev_close } else { points[0].price };
+    let pct_chg = if base_prev > 0.0 {
+        (last.price / base_prev - 1.0) * 100.0
+    } else {
+        0.0
+    };
+
+    // 1. Stoikov Microprice & Exponentially Weighted 5-Level Order Book Imbalance
+    let (microprice, microprice_bias_bps, weighted_book_imbalance_pct) = if let Some(book) = ob {
+        let b1 = book.bids.first();
+        let a1 = book.asks.first();
+        let (mp, bias) = match (b1, a1) {
+            (Some(b), Some(a)) if b.price > 0.0 && a.price > 0.0 && b.lots + a.lots > 0 => {
+                let mid = (b.price + a.price) * 0.5;
+                let mp_v = (a.price * (b.lots as f64) + b.price * (a.lots as f64))
+                    / ((b.lots + a.lots) as f64);
+                let bps = if mid > 0.0 { (mp_v / mid - 1.0) * 10_000.0 } else { 0.0 };
+                (Some(round_n(mp_v, 4)), Some(round_n(bps, 1)))
+            }
+            _ => (None, None),
+        };
+        let weights = [1.0, 0.70, 0.50, 0.35, 0.25];
+        let mut w_bid = 0.0;
+        let mut w_ask = 0.0;
+        for (k, &w) in weights.iter().enumerate() {
+            if let Some(b) = book.bids.get(k) {
+                w_bid += w * (b.lots.max(0) as f64);
+            }
+            if let Some(a) = book.asks.get(k) {
+                w_ask += w * (a.lots.max(0) as f64);
+            }
+        }
+        let w_imb = if w_bid + w_ask > 0.0 {
+            Some(round_n((w_bid - w_ask) / (w_bid + w_ask) * 100.0, 1))
+        } else {
+            None
+        };
+        (mp, bias, w_imb)
+    } else {
+        (None, None, None)
+    };
+
+    // 2. Online Intraday Regime Classifier
+    let recent_15_vol = if n >= 15 {
+        let s: f64 = points[n - 15..n].iter().map(|p| p.volume_lots.max(0) as f64).sum();
+        s / 15.0
+    } else {
+        micro.avg_minute_vol_lots.max(1.0)
+    };
+    let vol_contraction = if micro.avg_minute_vol_lots > 0.0 {
+        recent_15_vol / micro.avg_minute_vol_lots
+    } else {
+        1.0
+    };
+    let daily_uptrend = daily
+        .and_then(|d| d.ma5.zip(d.ma20).map(|(m5, m20)| m5 > m20 && d.prev_close > m20))
+        .unwrap_or(false);
+    let at_limit_up = ob
+        .and_then(|b| b.limit_up_price)
+        .map(|lu| !is_index && last.price >= lu - 0.005)
+        .unwrap_or(false);
+
+    let (intraday_regime, intraday_regime_cn) = if at_limit_up
+        || (pct_chg >= 4.0 && micro.close_vs_vwap_pct >= 1.2 && micro.above_vwap_ratio_pct >= 65.0)
+    {
+        if vol_contraction <= 0.65 && !at_limit_up && micro.pullback_from_high_pct >= -3.8 {
+            ("HIGH_TIGHT_ACCUM", "高位缩量蓄势·防卖飞")
+        } else {
+            ("STRONG_TREND_SURGE", "强趋势主升·均价强托")
+        }
+    } else if micro.close_vs_vwap_pct >= 0.8
+        && micro.above_vwap_ratio_pct >= 58.0
+        && vol_contraction <= 0.60
+        && micro.pullback_from_high_pct >= -3.2
+    {
+        ("HIGH_TIGHT_ACCUM", "高位缩量蓄势·观察二波")
+    } else if micro.trapped_vol_ratio_pct >= 68.0
+        || (micro.close_vs_vwap_pct <= -0.8 && micro.pullback_from_high_pct <= -3.0)
+    {
+        ("DISTRIBUTION_FADE", "高位派发/弱势阴跌")
+    } else {
+        ("MEAN_REVERT_RANGE", "震荡均值回归·适合做T")
+    };
+
+    // 3. Standardized Log-Odds Probability Scores (transparent additive linear drivers)
+    let mut drivers: Vec<String> = Vec::new();
+    let mut z_up = 0.0_f64;
+
+    // Driver A: VWAP stance & intraday above-vwap persistence
+    let vwap_term = (micro.close_vs_vwap_pct / 2.2).clamp(-1.4, 1.4)
+        + ((micro.above_vwap_ratio_pct - 50.0) / 40.0).clamp(-0.9, 0.9);
+    z_up += vwap_term * 0.65;
+    if micro.close_vs_vwap_pct >= 1.0 {
+        drivers.push(format!("站稳VWAP上方 {:+.2}%（全天 {:.0}% 时段居均价上）", micro.close_vs_vwap_pct, micro.above_vwap_ratio_pct));
+    } else if micro.close_vs_vwap_pct <= -0.8 {
+        drivers.push(format!("受制于VWAP下方 {:+.2}%，当日套牢盘 {:.1}%", micro.close_vs_vwap_pct, micro.trapped_vol_ratio_pct));
+    }
+
+    // Driver B: CVD & trapped volume pressure
+    let trap_term = ((50.0 - micro.trapped_vol_ratio_pct) / 35.0).clamp(-1.2, 1.2);
+    z_up += trap_term * 0.55;
+    if micro.cvd_end_lots > 0 {
+        z_up += 0.35;
+    } else if micro.cvd_end_lots < 0 {
+        z_up -= 0.35;
+    }
+
+    // Driver C: Stoikov Microprice + 5-level weighted book imbalance + Outer/Inner ratio
+    if let Some(bps) = microprice_bias_bps {
+        z_up += (bps / 12.0).clamp(-0.6, 0.6);
+    }
+    if let Some(imb) = weighted_book_imbalance_pct {
+        z_up += (imb / 65.0).clamp(-0.6, 0.6);
+        if imb.abs() >= 30.0 {
+            drivers.push(format!(
+                "五档加权委比 {:+.1}%{}",
+                imb,
+                microprice_bias_bps
+                    .map(|b| format!("（Stoikov微价偏离 {:+.1}bps）", b))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(out_r) = ob.and_then(|b| b.outer_ratio_pct) {
+        z_up += ((out_r - 50.0) / 14.0).clamp(-0.7, 0.7);
+        if out_r >= 55.0 || out_r <= 45.0 {
+            drivers.push(format!("主动外盘占比 {:.1}%（{}）", out_r, if out_r >= 55.0 { "买盘主动" } else { "卖盘偏重" }));
+        }
+    }
+
+    // Driver D: Pre-open Daily Context (Trend & CYQ winner%)
+    if daily_uptrend {
+        z_up += 0.35;
+        drivers.push("日线均线多头（MA5>MA20）提供趋势顺风".to_string());
+    }
+    if let Some(w) = daily.and_then(|d| d.cyq_winner_pct) {
+        if w >= 75.0 {
+            z_up += 0.25;
+        } else if w <= 18.0 {
+            z_up -= 0.35;
+            drivers.push(format!("盘前日线CYQ获利盘仅 {:.1}%，上方解套抛压重", w));
+        }
+    }
+
+    let prob_continue_up_pct = if at_limit_up {
+        round_n(85.0 + ob.and_then(|b| b.seal_amount_yi).unwrap_or(0.0).min(1.2) * 10.0, 1).min(97.0)
+    } else {
+        round_n(sigmoid(z_up) * 100.0, 1)
+    };
+
+    // Fade / Bull-Trap Risk Probability
+    let mut z_fade = -0.35 - z_up * 0.65;
+    if micro.max_up_dev_vwap_pct >= 3.5 && micro.pullback_from_high_pct <= -2.5 {
+        z_fade += 0.95;
+    }
+    if micro.trapped_vol_ratio_pct >= 72.0 {
+        z_fade += 0.85;
+    }
+    if intraday_regime == "HIGH_TIGHT_ACCUM" {
+        z_fade -= 0.75;
+        drivers.push(format!("近15分钟缩量至 {:.2}x 均量且回撤浅，判定高位蓄势而非派发", vol_contraction));
+    }
+    let prob_fade_risk_pct = if at_limit_up {
+        let seal_yi = ob.and_then(|b| b.seal_amount_yi).unwrap_or(0.0);
+        round_n((22.0 - seal_yi * 14.0).clamp(4.0, 35.0), 1)
+    } else {
+        round_n(sigmoid(z_fade) * 100.0, 1)
+    };
+
+    // Intraday Limit-Up Probability (only meaningful for stocks, not indices)
+    let prob_limit_up_pct = if is_index {
+        0.0
+    } else if at_limit_up {
+        round_n(100.0 - prob_fade_risk_pct * 0.6, 1).clamp(70.0, 98.0)
+    } else if let Some(lu) = ob.and_then(|b| b.limit_up_price) {
+        let dist_to_lu_pct = if last.price > 0.0 {
+            (lu / last.price - 1.0) * 100.0
+        } else {
+            10.0
+        };
+        if dist_to_lu_pct >= 7.5 || pct_chg < 0.0 {
+            round_n((sigmoid(-3.2 - dist_to_lu_pct * 0.35) * 100.0).clamp(0.5, 6.0), 1)
+        } else {
+            let z_lu = 1.6 - dist_to_lu_pct * 0.72 + (micro.close_vs_vwap_pct * 0.22).clamp(-0.8, 1.0)
+                + if intraday_regime == "STRONG_TREND_SURGE" || intraday_regime == "HIGH_TIGHT_ACCUM" { 0.55 } else { -0.45 }
+                + ob.and_then(|b| b.outer_ratio_pct).map(|r| (r - 50.0) * 0.05).unwrap_or(0.0);
+            round_n((sigmoid(z_lu) * 100.0).clamp(1.0, 88.0), 1)
+        }
+    } else {
+        0.0
+    };
+
+    RealtimeForecast {
+        intraday_regime,
+        intraday_regime_cn,
+        microprice,
+        microprice_bias_bps,
+        weighted_book_imbalance_pct,
+        prob_continue_up_pct,
+        prob_limit_up_pct,
+        prob_fade_risk_pct,
+        drivers,
+        forecast_note: FORECAST_NOTE,
     }
 }
 
@@ -1535,7 +1935,7 @@ fn parse_order_book_from_qt(
     })
 }
 
-fn resolve_tc_code(db_path: &Path, raw: &str) -> Result<(String, String), String> {
+pub(crate) fn resolve_tc_code(db_path: &Path, raw: &str) -> Result<(String, String), String> {
     let q = raw.trim();
     if q.is_empty() {
         return Err("Empty query".to_string());
@@ -1727,6 +2127,14 @@ pub fn query_intraday(db_path: &Path, query: &str) -> Result<IntradayResponse, S
         limit_up_price,
         daily_levels.as_ref(),
     );
+    let forecast = compute_realtime_forecast(
+        &points,
+        &microstructure,
+        order_book.as_ref(),
+        daily_levels.as_ref(),
+        prev_close,
+        is_index,
+    );
 
     Ok(IntradayResponse {
         ok: true,
@@ -1748,6 +2156,7 @@ pub fn query_intraday(db_path: &Path, query: &str) -> Result<IntradayResponse, S
         order_book,
         daily_levels,
         strategy,
+        forecast,
     })
 }
 

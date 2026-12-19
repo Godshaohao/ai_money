@@ -21,6 +21,18 @@ pub struct RadarEngine {
     history: Arc<Mutex<HashMap<String, VecDeque<TickSample>>>>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PrevDayContext {
+    close: f64,
+    ret_1d: f64,
+    ret_20d: f64,
+    above_ma60: bool,
+    limit_up_cnt_10d: i32,
+    was_zhaban: bool,
+    was_first_yin: bool,
+    ultrashort_tag: Option<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 struct StaticMeta {
     ts_code: String,
@@ -32,6 +44,7 @@ struct StaticMeta {
     prev_streak: i32,
     ret_5d: Option<f64>,
     leader_role: Option<String>,
+    prev_ctx: PrevDayContext,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -221,6 +234,7 @@ fn load_pool_metas(
                                     prev_streak: row.4,
                                     ret_5d: row.5,
                                     leader_role: None,
+                                    prev_ctx: PrevDayContext::default(),
                                 },
                             );
                         }
@@ -275,6 +289,7 @@ fn load_pool_metas(
                             prev_streak: item.5,
                             ret_5d: item.6,
                             leader_role: item.7,
+                            prev_ctx: PrevDayContext::default(),
                         },
                     );
                 }
@@ -323,11 +338,100 @@ fn load_pool_metas(
                             prev_streak: item.4,
                             ret_5d: item.5,
                             leader_role: None,
+                            prev_ctx: PrevDayContext::default(),
                         },
                     );
                 }
             }
             "全市场高成交活跃Top池"
+        }
+        "ultrashort" => {
+            // Ultra-short candidate pool: yesterday's Zhaban, 20cm strong crash, bull-trend crash, and 2B+ leader first-yin
+            let mut stmt = con
+                .prepare(
+                    "WITH cands AS (
+                        SELECT
+                            sf.ts_code,
+                            sb.symbol,
+                            sb.name,
+                            COALESCE(sb.board, '') AS board,
+                            COALESCE(sf.streak_limit_up, 0) AS streak_limit_up,
+                            sf.ret_5d,
+                            sf.amount,
+                            CASE
+                                WHEN sf.is_limit_up = FALSE AND sf.is_limit_down = FALSE
+                                     AND sf.close > 0 AND (1.0 + COALESCE(sf.ret_1d, 0.0)) > 0.1
+                                     AND db.high >= (sf.close / (1.0 + sf.ret_1d)) * CASE WHEN sf.board = 'CHINEXT' THEN 1.195 ELSE 1.096 END
+                                     AND sf.above_ma20 = TRUE AND sf.above_ma60 = TRUE AND sf.amount >= 3e8
+                                THEN 1
+                                WHEN sf.board = 'CHINEXT'
+                                     AND (COALESCE(sf.limit_up_cnt_10d, 0) >= 1 OR COALESCE(sf.ret_20d, 0.0) >= 0.20)
+                                     AND sf.ret_1d <= -0.045 AND sf.is_limit_down = FALSE
+                                     AND sf.above_ma60 = TRUE AND sf.amount_ma5 >= 3e8
+                                THEN 2
+                                WHEN COALESCE(sf.prev_streak_limit_up, 0) >= 2
+                                     AND sf.is_limit_up = FALSE AND sf.is_limit_down = FALSE
+                                     AND sf.ret_1d BETWEEN -0.08 AND 0.02 AND sf.amount >= 3e8
+                                THEN 3
+                                WHEN sf.above_ma60 = TRUE AND COALESCE(sf.ret_20d_pct_rank, 0.0) >= 0.70
+                                     AND sf.ret_1d <= -0.055 AND sf.is_limit_down = FALSE AND sf.amount_ma5 >= 3e8
+                                THEN 4
+                                ELSE 9
+                            END AS us_pri
+                        FROM stock_factors_daily sf
+                        JOIN daily_bar db ON db.ts_code = sf.ts_code AND db.trade_date = sf.trade_date
+                        JOIN stock_basic sb ON sb.ts_code = sf.ts_code
+                        WHERE sf.trade_date = ?
+                          AND COALESCE(sb.is_st, FALSE) = FALSE
+                          AND sb.market IN ('SH', 'SZ')
+                    )
+                    SELECT ts_code, symbol, name, board, streak_limit_up, ret_5d, us_pri
+                    FROM cands
+                    WHERE us_pri <= 4
+                    ORDER BY us_pri ASC, amount DESC
+                    LIMIT ?",
+                )
+                .map_err(|e| format!("ultrashort prepare failed: {e}"))?;
+            let rows = stmt
+                .query_map(duckdb::params![eff_date, lim], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i32>(4)?,
+                        r.get::<_, Option<f64>>(5)?,
+                        r.get::<_, i32>(6)?,
+                    ))
+                })
+                .map_err(|e| format!("ultrashort query failed: {e}"))?;
+            for item in rows.flatten() {
+                if let Some(tc) = ts_to_tc(&item.0) {
+                    let role = match item.6 {
+                        1 => "炸板待弱转强",
+                        2 => "20cm急杀待反抽",
+                        3 => "连板首阴待反核",
+                        _ => "多头错杀待反核",
+                    };
+                    push_meta(
+                        &mut metas,
+                        &mut seen,
+                        StaticMeta {
+                            ts_code: item.0,
+                            tc_code: tc,
+                            symbol: item.1,
+                            name: item.2,
+                            board: item.3,
+                            related_board: None,
+                            prev_streak: item.4,
+                            ret_5d: item.5,
+                            leader_role: Some(role.to_string()),
+                            prev_ctx: PrevDayContext::default(),
+                        },
+                    );
+                }
+            }
+            "超短战法观察池（炸板/20cm反抽/反核/首阴）"
         }
         _ => {
             // Default: "leaders" = Yesterday limit-up ladder + leader candidates up to limit
@@ -366,6 +470,7 @@ fn load_pool_metas(
                             prev_streak: item.4,
                             ret_5d: None,
                             leader_role: Some(format!("昨{}板", item.4)),
+                            prev_ctx: PrevDayContext::default(),
                         },
                     );
                 }
@@ -410,6 +515,7 @@ fn load_pool_metas(
                                         prev_streak: item.5,
                                         ret_5d: item.6,
                                         leader_role: item.7,
+                                        prev_ctx: PrevDayContext::default(),
                                     },
                                 );
                             }
@@ -420,6 +526,74 @@ fn load_pool_metas(
             "昨日涨停梯队与核心龙头池"
         }
     };
+
+    // Enrich all loaded pool stocks with latest DB bar context for ultra-short cross-day detection
+    if !metas.is_empty() && eff_date > 0 {
+        let in_clause = metas
+            .iter()
+            .map(|m| format!("'{}'", m.ts_code.replace('\'', "")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ctx_sql = format!(
+            "SELECT sf.ts_code, COALESCE(sf.close, 0.0), COALESCE(sf.ret_1d, 0.0), COALESCE(sf.ret_20d, 0.0),
+                    COALESCE(sf.above_ma60, FALSE), COALESCE(sf.limit_up_cnt_10d, 0),
+                    (sf.is_limit_up = FALSE AND sf.is_limit_down = FALSE AND sf.close > 0
+                     AND (1.0 + COALESCE(sf.ret_1d, 0.0)) > 0.1
+                     AND db.high >= (sf.close / (1.0 + sf.ret_1d)) * CASE WHEN sf.board = 'CHINEXT' THEN 1.195 ELSE 1.096 END
+                     AND COALESCE(sf.above_ma20, FALSE) = TRUE) AS was_zhaban,
+                    (COALESCE(sf.prev_streak_limit_up, 0) >= 2 AND sf.is_limit_up = FALSE AND sf.is_limit_down = FALSE
+                     AND COALESCE(sf.ret_1d, 0.0) BETWEEN -0.08 AND 0.02) AS was_first_yin
+             FROM stock_factors_daily sf
+             JOIN daily_bar db ON db.ts_code = sf.ts_code AND db.trade_date = sf.trade_date
+             WHERE sf.trade_date = ? AND sf.ts_code IN ({in_clause})"
+        );
+        if let Ok(mut cstmt) = con.prepare(&ctx_sql) {
+            let mut ctx_map: HashMap<String, PrevDayContext> = HashMap::new();
+            if let Ok(crows) = cstmt.query_map([eff_date], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, i32>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, bool>(7)?,
+                ))
+            }) {
+                for row in crows.flatten() {
+                    let (ts, close, r1, r20, ma60, lu10, zb, fy) = row;
+                    let tag = if zb {
+                        Some("炸板待弱转强")
+                    } else if fy {
+                        Some("连板首阴待反核")
+                    } else if ma60 && r1 <= -0.045 && (lu10 >= 1 || r20 >= 0.20) {
+                        Some("强股急杀待反核")
+                    } else {
+                        None
+                    };
+                    ctx_map.insert(
+                        ts,
+                        PrevDayContext {
+                            close,
+                            ret_1d: r1,
+                            ret_20d: r20,
+                            above_ma60: ma60,
+                            limit_up_cnt_10d: lu10,
+                            was_zhaban: zb,
+                            was_first_yin: fy,
+                            ultrashort_tag: tag,
+                        },
+                    );
+                }
+            }
+            for m in &mut metas {
+                if let Some(c) = ctx_map.remove(&m.ts_code) {
+                    m.prev_ctx = c;
+                }
+            }
+        }
+    }
 
     Ok((latest_date, pool_label, metas))
 }
@@ -581,6 +755,9 @@ fn fetch_batch_quotes(tc_codes: &[String]) -> Result<HashMap<String, ParsedBatch
 
 fn classify_live_alerts(
     q: &ParsedBatchQuote,
+    board: &str,
+    prev_ctx: &PrevDayContext,
+    open_pct_chg: f64,
     price_vs_vwap_pct: f64,
     pullback_from_high_pct: f64,
     rebound_from_low_pct: f64,
@@ -741,6 +918,114 @@ fn classify_live_alerts(
         score += 26.0;
     }
 
+    // ===== Ultra-Short Cross-Day & Microstructure Playbook Alerts =====
+    // Determine whether prev_ctx represents strictly YESTERDAY (live trading day) vs TODAY'S already-synced close (post-market)
+    let ctx_is_yesterday = prev_ctx.close > 0.0
+        && ((q.prev_close - prev_ctx.close).abs() / prev_ctx.close) < 0.015;
+    let ctx_is_today_close = prev_ctx.close > 0.0
+        && !ctx_is_yesterday
+        && ((q.price - prev_ctx.close).abs() / prev_ctx.close) < 0.015;
+
+    if ctx_is_yesterday {
+        // 8a. Zhaban Next-Day Auction Weak-to-Strong (炸板次日竞价弱转强, OOS PF=1.09)
+        if prev_ctx.was_zhaban
+            && !is_lu
+            && (1.5..=6.0).contains(&open_pct_chg)
+            && price_vs_vwap_pct >= -0.3
+            && q.pct_chg > 0.5
+        {
+            alerts.push(RadarAlert {
+                code: "ZHABAN_W2S_LIVE",
+                label: format!("炸板弱转强 (开{open_pct_chg:+.1}%)"),
+                tone: "good",
+                detail: format!(
+                    "昨日盘中炸板换手，今日竞价超预期高开 {:+.2}%（非一字），现站稳均价 {:+.2}%（超短H=1观察点）",
+                    open_pct_chg, price_vs_vwap_pct
+                ),
+            });
+            score += 40.0;
+        }
+
+        // 8b. 20cm ChiNext Strong-Gene Panic Low-Open Rebound (20cm 创业板恐慌低开反抽, OOS PF=1.32)
+        if board == "CHINEXT"
+            && prev_ctx.above_ma60
+            && (prev_ctx.limit_up_cnt_10d >= 1 || prev_ctx.ret_20d >= 0.20)
+            && prev_ctx.ret_1d <= -0.045
+            && (-6.5..=-1.0).contains(&open_pct_chg)
+            && !is_ld
+            && (rebound_from_low_pct >= 1.5 || price_vs_vwap_pct >= -0.2)
+        {
+            alerts.push(RadarAlert {
+                code: "CHINEXT_20CM_REBOUND_LIVE",
+                label: format!("20cm恐慌反抽 (开{open_pct_chg:+.1}%)"),
+                tone: "good",
+                detail: format!(
+                    "创业板多头强势基因股昨跌 {:.1}%、今竞价低开 {:+.2}% 后企稳回升（距低反弹 +{:.2}%，6年实证 PF=1.31）",
+                    prev_ctx.ret_1d * 100.0, open_pct_chg, rebound_from_low_pct
+                ),
+            });
+            score += 44.0;
+        } else if prev_ctx.above_ma60
+            && prev_ctx.ret_1d <= -0.045
+            && (-6.0..=-1.0).contains(&open_pct_chg)
+            && !is_ld
+            && (rebound_from_low_pct >= 1.2 || price_vs_vwap_pct >= -0.2)
+        {
+            // 8c. Bull-trend / First-yin Panic Anti-Nuclear Low Absorb (多头/首阴恐慌反核低吸, OOS PF=1.10)
+            alerts.push(RadarAlert {
+                code: "PANIC_REBOUND_LIVE",
+                label: format!(
+                    "{} (开{open_pct_chg:+.1}%)",
+                    if prev_ctx.was_first_yin { "首阴反核低吸" } else { "多头反核低吸" }
+                ),
+                tone: "good",
+                detail: format!(
+                    "MA60多头股昨急杀 {:.1}%、今竞价恐慌低开 {:+.2}% 后获承接（距低反弹 +{:.2}%，偏均 {:+.2}%）",
+                    prev_ctx.ret_1d * 100.0, open_pct_chg, rebound_from_low_pct, price_vs_vwap_pct
+                ),
+            });
+            score += 36.0;
+        }
+    } else if ctx_is_today_close {
+        // Post-market review mode: surface next-day 9:25 auction watch plan directly
+        if let Some(tag) = prev_ctx.ultrashort_tag {
+            let plan = if prev_ctx.was_zhaban {
+                "次日 9:25 竞价高开 +1.5%~+6.0% 且非一字 → 触发「炸板弱转强」观察"
+            } else if board == "CHINEXT" {
+                "次日 9:25 竞价恐慌低开 -6.0%~-1.5% 且企稳 → 触发「20cm恐慌反抽」观察 (实证PF=1.31)"
+            } else if prev_ctx.was_first_yin {
+                "次日 9:25 竞价低开 -6.0%~-1.5% 不核按钮 → 触发「连板首阴反核」观察"
+            } else {
+                "次日 9:25 竞价低开 -5.0%~-1.0% 且企稳 → 触发「多头错杀反核」观察 (实证PF=1.12)"
+            };
+            alerts.push(RadarAlert {
+                code: "ULTRASHORT_PREP",
+                label: format!("明日竞价:{tag}"),
+                tone: "info",
+                detail: format!("当日涨跌 {:+.2}% | {plan}", q.pct_chg),
+            });
+            score += 18.0;
+        }
+    }
+
+    // 9. Tail-Session Naked-Bull Trap Warning (14:25~15:00 无板尾盘光头急拉 -> 实证次日隔夜胜率仅26.5%)
+    let is_tail_time = q.quote_time.as_str() >= "14:25:00" && q.quote_time.as_str() <= "15:05:00";
+    if is_tail_time
+        && !is_lu
+        && !ever_lu
+        && (3.2..=8.5).contains(&q.pct_chg)
+        && pullback_from_high_pct >= -1.2
+        && q.vol_ratio.map(|v| v >= 1.4).unwrap_or(false)
+    {
+        alerts.push(RadarAlert {
+            code: "TAIL_TRAP_WARN",
+            label: format!("尾盘光头急拉 ({:+.1}%)", q.pct_chg),
+            tone: "warn",
+            detail: "尾盘逼近全天最高价但未封板：本机6年2万笔实证显示追尾盘光头次日隔夜胜率仅26.5%(PF=0.44)，谨防次日低开兑现".to_string(),
+        });
+        score += 16.0;
+    }
+
     (alerts, round_n(score, 2))
 }
 
@@ -865,6 +1150,9 @@ impl RadarEngine {
 
             let (alerts, priority_score) = classify_live_alerts(
                 q,
+                &meta.board,
+                &meta.prev_ctx,
+                open_pct_chg,
                 price_vs_vwap_pct,
                 pullback_from_high_pct,
                 rebound_from_low_pct,
@@ -959,14 +1247,19 @@ impl RadarEngine {
         items.sort_by(|a, b| b.priority_score.total_cmp(&a.priority_score));
         alert_feed.sort_by(|a, b| {
             let rank = |code: &str| match code {
-                "LIMIT_UP_BROKEN" => 0,
-                "SEAL_DECAY_WARN" => 1,
-                "PRE_LIMIT_SURGE" => 2,
-                "LIMIT_UP_SEAL" => 3,
-                "WEAK_TO_STRONG_LIVE" => 4,
-                "DEEP_DROP_WARN" => 5,
-                "BULL_TRAP_LIVE" => 6,
-                _ => 7,
+                "CHINEXT_20CM_REBOUND_LIVE" => 0,
+                "ZHABAN_W2S_LIVE" => 1,
+                "PANIC_REBOUND_LIVE" => 2,
+                "LIMIT_UP_BROKEN" => 3,
+                "SEAL_DECAY_WARN" => 4,
+                "PRE_LIMIT_SURGE" => 5,
+                "LIMIT_UP_SEAL" => 6,
+                "WEAK_TO_STRONG_LIVE" => 7,
+                "DEEP_DROP_WARN" => 8,
+                "BULL_TRAP_LIVE" => 9,
+                "ULTRASHORT_PREP" => 10,
+                "TAIL_TRAP_WARN" => 11,
+                _ => 12,
             };
             rank(a.alert.code)
                 .cmp(&rank(b.alert.code))
@@ -1035,13 +1328,30 @@ mod tests {
         assert!((q1.price - 7.00).abs() < 1e-6);
         assert!((q1.vwap - 7.12).abs() < 1e-6);
         assert_eq!(q1.quote_time, "16:14:27");
-        let (a1, _) = classify_live_alerts(q1, -1.69, -5.79, 0.86, Some(42.6), None, None, None, None);
+        let empty_ctx = PrevDayContext::default();
+        let (a1, _) = classify_live_alerts(q1, "SZ_MAIN", &empty_ctx, -5.33, -1.69, -5.79, 0.86, Some(42.6), None, None, None, None);
         assert!(a1.iter().any(|x| x.code == "DEEP_DROP_WARN"));
 
         let q2 = map.get("sz002642").expect("002642 parsed");
         let seal_yi = round_n(q2.bid1_price * (q2.bid1_lots as f64) * 100.0 / 1e8, 3);
         assert!(seal_yi > 0.5);
-        let (a2, _) = classify_live_alerts(q2, 4.72, 0.0, 12.93, Some(49.2), None, Some(seal_yi), Some(1.8), None);
+        let (a2, _) = classify_live_alerts(q2, "SZ_MAIN", &empty_ctx, -0.69, 4.72, 0.0, 12.93, Some(49.2), None, Some(seal_yi), Some(1.8), None);
         assert!(a2.iter().any(|x| x.code == "LIMIT_UP_SEAL"));
+
+        // Verify live Zhaban weak-to-strong trigger when prev_ctx matches yesterday's close
+        let zb_ctx = PrevDayContext {
+            close: q1.prev_close,
+            ret_1d: 0.04,
+            ret_20d: 0.18,
+            above_ma60: true,
+            limit_up_cnt_10d: 1,
+            was_zhaban: true,
+            was_first_yin: false,
+            ultrashort_tag: Some("炸板待弱转强"),
+        };
+        let mut q_w2s = q1.clone();
+        q_w2s.pct_chg = 4.2;
+        let (a3, _) = classify_live_alerts(&q_w2s, "SZ_MAIN", &zb_ctx, 3.1, 0.8, -0.5, 2.0, Some(58.0), None, None, None, None);
+        assert!(a3.iter().any(|x| x.code == "ZHABAN_W2S_LIVE"));
     }
 }

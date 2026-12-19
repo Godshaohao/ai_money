@@ -250,6 +250,48 @@ export type EnrichedDailyBar = {
   breakout_20d: boolean;
 };
 
+export type AlphaBetaMetrics = {
+  benchmark_code: string;
+  benchmark_name: string;
+  window_days: number;
+  sample_days: number;
+  alpha_ann_pct: number;
+  beta: number;
+  upside_beta: number | null;
+  downside_beta: number | null;
+  beta_asymmetry: number | null;
+  ivol_ann_pct: number;
+  info_ratio: number | null;
+  r_squared: number;
+  corr: number;
+  lead_lag_score: number | null;
+  style_label: string;
+};
+
+export type DailySignalEvent = {
+  trade_date: number;
+  price: number;
+  code: string;
+  short_tag: string;
+  title: string;
+  severity: "critical" | "warn" | "good" | "info";
+  category: "DIVERGENCE" | "STRUCTURE" | "MARGIN";
+  detail: string;
+};
+
+export type StockMarginSummary = {
+  as_of_date: number;
+  margin_balance_yi: number;
+  margin_buy_yi: number;
+  margin_net_buy_1d_yi: number | null;
+  margin_net_buy_5d_yi: number | null;
+  short_balance_yi: number | null;
+  margin_to_float_mv_pct: number | null;
+  margin_buy_to_amount_pct: number | null;
+  crowding_label: string;
+  trap_warning: string | null;
+};
+
 export type StockDetailResponse = {
   ok: boolean;
   stock: {
@@ -269,6 +311,11 @@ export type StockDetailResponse = {
   }>;
   bars: EnrichedDailyBar[];
   cyq?: CyqSummary | null;
+  alpha_beta_market?: AlphaBetaMetrics | null;
+  alpha_beta_market_120d?: AlphaBetaMetrics | null;
+  alpha_beta_board?: AlphaBetaMetrics | null;
+  margin?: StockMarginSummary | null;
+  major_signals?: DailySignalEvent[];
   recent_a_kill_events: AKillEventRow[];
 };
 
@@ -577,7 +624,10 @@ export type StrategySignal = {
   short_tag: string;
   reason: string;
   invalidation_price: number | null;
+  eval_30m_pct?: number;
+  mfe_pct?: number;
   eval_to_close_pct: number;
+  is_favorable_30m?: boolean;
   is_favorable_to_close: boolean;
 };
 
@@ -588,6 +638,7 @@ export type StrategySummary = {
   long_signal_count: number;
   short_signal_count: number;
   favorable_count: number;
+  favorable_30m_count?: number;
   intraday_amp_pct: number;
   t0_cost_threshold_pct: number;
   t0_feasible: boolean;
@@ -596,6 +647,19 @@ export type StrategySummary = {
   simulated_t0_pair_desc: string | null;
   signals: StrategySignal[];
   causal_note: string;
+};
+
+export type RealtimeForecast = {
+  intraday_regime: "STRONG_TREND_SURGE" | "HIGH_TIGHT_ACCUM" | "MEAN_REVERT_RANGE" | "DISTRIBUTION_FADE";
+  intraday_regime_cn: string;
+  microprice: number | null;
+  microprice_bias_bps: number | null;
+  weighted_book_imbalance_pct: number | null;
+  prob_continue_up_pct: number;
+  prob_limit_up_pct: number;
+  prob_fade_risk_pct: number;
+  drivers: string[];
+  forecast_note: string;
 };
 
 export type IntradayResponse = {
@@ -618,6 +682,7 @@ export type IntradayResponse = {
   order_book?: OrderBookSnapshot | null;
   daily_levels?: DailyContextLevels | null;
   strategy?: StrategySummary | null;
+  forecast?: RealtimeForecast | null;
 };
 
 export type RadarAlert = {
@@ -765,8 +830,130 @@ export function fetchIntraday(query: string) {
   return getJson<IntradayResponse>(`/api/market/intraday/${encodeURIComponent(query)}`);
 }
 
+export type MarketMajorSignal = {
+  code: string;
+  category: "DIVERGENCE" | "MARGIN" | "LINKAGE" | "SENTIMENT" | "LIQUIDITY";
+  severity: "critical" | "warn" | "good" | "info";
+  title: string;
+  metric_badge: string;
+  detail: string;
+};
+
+export type MarginHistoryPoint = {
+  trade_date: number;
+  margin_balance_yi: number;
+  margin_buy_yi: number;
+  margin_buy_share_pct: number | null;
+  avg_maintenance_ratio: number | null;
+  margin_zscore_60d: number | null;
+};
+
+export type MarginMarketOverview = {
+  as_of_date: number;
+  margin_balance_yi: number;
+  short_balance_yi: number;
+  margin_buy_yi: number;
+  margin_buy_share_pct: number | null;
+  avg_maintenance_ratio: number | null;
+  debt_investor_wan: number | null;
+  margin_balance_chg_1d_yi: number | null;
+  margin_balance_chg_5d_yi: number | null;
+  margin_zscore_60d: number | null;
+  margin_pct_rank_250d: number | null;
+  leverage_regime: string;
+  series: MarginHistoryPoint[];
+};
+
+export type MarginRiskStockRow = {
+  ts_code: string;
+  symbol: string;
+  name: string;
+  board: string;
+  margin_date: number;
+  close: number;
+  ret_5d_pct: number;
+  ret_20d_pct: number | null;
+  margin_balance_yi: number;
+  margin_buy_yi: number;
+  margin_net_buy_5d_yi: number;
+  margin_to_float_mv_pct: number | null;
+  margin_buy_to_amount_pct: number | null;
+  below_ma20: boolean;
+  risk_tag: string;
+};
+
+export type RiskSignalsResponse = {
+  ok: boolean;
+  as_of_date: number;
+  ar_current: number | null;
+  ar_zscore: number | null;
+  ar_regime: string | null;
+  major_signals: MarketMajorSignal[];
+  margin_market: MarginMarketOverview | null;
+  margin_trap_stocks: MarginRiskStockRow[];
+  margin_crowded_stocks: MarginRiskStockRow[];
+  elapsed_ms: number;
+  note: string;
+};
+
+export type AbsorptionPoint = {
+  trade_date: number;
+  absorption_ratio: number;
+  avg_pairwise_corr: number;
+};
+
+export type BoardPairLink = {
+  board_a_id: string;
+  board_a_name: string;
+  board_b_id: string;
+  board_b_name: string;
+  corr: number;
+  relation: "RESONANCE" | "SEESAW";
+};
+
+export type MatrixBoardMeta = {
+  board_id: string;
+  name: string;
+  ret_5d_pct: number;
+  ret_20d_pct: number;
+};
+
+export type BoardCohesionRow = {
+  board_id: string;
+  name: string;
+  board_type: string;
+  member_count: number;
+  cohesion_score: number;
+  same_dir_ratio_pct: number;
+  avg_member_corr: number;
+  board_ret_5d_pct: number;
+  pioneer_ts_code: string | null;
+  pioneer_name: string | null;
+  pioneer_lead_lag: number | null;
+};
+
+export type LinkageResponse = {
+  ok: boolean;
+  as_of_date: number;
+  board_type: string;
+  window_days: number;
+  ar_current: number;
+  ar_ma20: number;
+  ar_zscore: number;
+  avg_corr_current: number;
+  ar_regime: string;
+  ar_series: AbsorptionPoint[];
+  matrix_boards: MatrixBoardMeta[];
+  matrix_values: number[][];
+  resonance_pairs: BoardPairLink[];
+  seesaw_pairs: BoardPairLink[];
+  cohesion_ranking: BoardCohesionRow[];
+  elapsed_ms: number;
+  note: string;
+};
+
 export function fetchMarketRadar(opts: {
-  pool: "leaders" | "hot_boards" | "active_top" | "watchlist";
+  pool: "leaders" | "hot_boards" | "active_top" | "ultrashort" | "watchlist";
   symbols?: string[];
   limit?: number;
 }) {
@@ -778,6 +965,349 @@ export function fetchMarketRadar(opts: {
     p.set("symbols", opts.symbols.join(","));
   }
   return getJson<RadarResponse>(`/api/market/radar?${p}`);
+}
+
+export function fetchRiskSignals() {
+  return getJson<RiskSignalsResponse>("/api/market/risk-signals");
+}
+
+export type Bar5m = {
+  time_label: string;
+  time_ts: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume_lots: number;
+  ema20: number | null;
+  ema60: number | null;
+  boll_upper: number | null;
+  boll_lower: number | null;
+  macd_dif: number | null;
+  macd_dea: number | null;
+  macd_hist: number | null;
+  rsi_12: number | null;
+  vol_ma20: number | null;
+};
+
+export type SwingPoint = {
+  index: number;
+  time_ts: number;
+  time_label: string;
+  price: number;
+  kind: "HIGH" | "LOW";
+  label: "HH" | "LH" | "HL" | "LL" | "H" | "L";
+  confirmed_at: number;
+};
+
+export type StructureEvent = {
+  index: number;
+  time_ts: number;
+  time_label: string;
+  price: number;
+  code: string;
+  short_tag: string;
+  title: string;
+  tone: "good" | "bad" | "warn" | "info";
+  detail: string;
+};
+
+export type ChanHub = {
+  start_time_ts: number;
+  end_time_ts: number;
+  start_label: string;
+  end_label: string;
+  zd: number;
+  zg: number;
+  mid: number;
+  width_pct: number;
+  is_latest: boolean;
+};
+
+export type FairValueGap = {
+  index: number;
+  time_ts: number;
+  time_label: string;
+  direction: "BULL" | "BEAR";
+  low: number;
+  high: number;
+  gap_pct: number;
+  mitigated: boolean;
+};
+
+export type Structure5mSummary = {
+  trend_state: "UPTREND" | "DOWNTREND" | "RANGE";
+  trend_label_cn: string;
+  latest_price: number;
+  period_ret_pct: number;
+  poc_price: number;
+  va70_low: number;
+  va70_high: number;
+  trapped_vol_ratio_pct: number;
+  active_hub: ChanHub | null;
+  unmitigated_bull_fvg_count: number;
+  unmitigated_bear_fvg_count: number;
+  bos_count: number;
+  choch_count: number;
+  sweep_count: number;
+  div_count: number;
+  diagnosis: string[];
+};
+
+export type Structure5mResponse = {
+  ok: boolean;
+  source: string;
+  ts_code: string;
+  tc_code: string;
+  name: string;
+  period: string;
+  period_label: string;
+  is_trading_session: boolean;
+  bars: Bar5m[];
+  swings: SwingPoint[];
+  hubs: ChanHub[];
+  fvgs: FairValueGap[];
+  events: StructureEvent[];
+  summary: Structure5mSummary;
+  elapsed_ms: number;
+  causal_note: string;
+};
+
+export function fetchSectorLinkage(boardType: "industry" | "concept" = "industry", window = 20) {
+  const p = new URLSearchParams({ board_type: boardType, window: String(window) });
+  return getJson<LinkageResponse>(`/api/market/linkage?${p}`);
+}
+
+export function fetchMarketStructure(
+  query: string,
+  period: "m5" | "m15" | "m30" | "m60" = "m5",
+  count = 320
+) {
+  const p = new URLSearchParams({ period, count: String(count) });
+  return getJson<Structure5mResponse>(`/api/market/structure/${encodeURIComponent(query)}?${p}`);
+}
+
+export type HorizonForecast = {
+  horizon_days: number;
+  sample_count: number;
+  win_rate_pct: number;
+  mean_ret_pct: number;
+  median_ret_pct: number;
+  p10_ret_pct: number;
+  p25_ret_pct: number;
+  p75_ret_pct: number;
+  p90_ret_pct: number;
+  big_gain_prob_pct: number;
+  big_loss_prob_pct: number;
+};
+
+export type AnalogCaseRow = {
+  ts_code: string;
+  name: string;
+  trade_date: number;
+  similarity_pct: number;
+  ret_1d_pct: number;
+  ret_5d_pct: number;
+  ret_20d_pct: number;
+  fwd_1d_pct: number;
+  fwd_3d_pct: number;
+  fwd_5d_pct: number;
+};
+
+export type AnalogForecastResponse = {
+  ok: boolean;
+  ts_code: string;
+  name: string;
+  as_of_date: number;
+  k_neighbors: number;
+  corpus_size: number;
+  avg_similarity_pct: number;
+  horizons: HorizonForecast[];
+  top_cases: AnalogCaseRow[];
+  elapsed_ms: number;
+  note: string;
+};
+
+export function fetchMarketAnalog(query: string, k = 50) {
+  const p = new URLSearchParams({ k: String(k) });
+  return getJson<AnalogForecastResponse>(`/api/market/analog/${encodeURIComponent(query)}?${p}`);
+}
+
+export type StageLaunchBenchmark = {
+  stage_code: "CHINEXT_20CM" | "1B" | "2B" | "3B";
+  stage_label: string;
+  target_desc: string;
+  total_count: number;
+  big_dragon_count: number;
+  base_dragon_rate_pct: number;
+  base_promote_rate_pct: number;
+  med_fwd5d_pct: number;
+  true_med_price: number;
+  fake_med_price: number;
+  true_med_pos60_pct: number;
+  fake_med_pos60_pct: number;
+};
+
+export type LaunchBenchmark = {
+  true_dragon_count: number;
+  fake_dragon_count: number;
+  base_rate_pct: number;
+  true_med_float_yi: number;
+  fake_med_float_yi: number;
+  true_med_turnover_pct: number;
+  fake_med_turnover_pct: number;
+  true_med_pos60_pct: number;
+  fake_med_pos60_pct: number;
+  true_med_max10d_pct: number;
+  fake_med_max10d_pct: number;
+  true_med_fwd5d_pct: number;
+  fake_med_fwd5d_pct: number;
+  by_stage: StageLaunchBenchmark[];
+};
+
+export type DivergenceBenchmark = {
+  div_type: string;
+  div_type_cn: string;
+  sample_count: number;
+  resume_consensus_pct: number;
+  a_kill_pct: number;
+  med_fwd1d_pct: number;
+  med_f5_max_pct: number;
+  med_f5_min_pct: number;
+};
+
+export type DragonPillars = {
+  cycle_crossing_score: number;
+  space_sector_score: number;
+  chip_price_score: number;
+  reg_headroom_boards: number;
+  reg_warning: string | null;
+};
+
+export type LaunchAnalogMatch = {
+  ts_code: string;
+  name: string;
+  launch_date: number;
+  similarity_pct: number;
+  launch_streak: number;
+  became_true_dragon: boolean;
+  max_future_streak: number;
+  max_gain_10d_pct: number;
+  fwd_5d_pct: number;
+};
+
+export type LaunchCandidateRow = {
+  ts_code: string;
+  symbol: string;
+  name: string;
+  board: string;
+  related_board: string | null;
+  stage_code: "CHINEXT_20CM" | "1B" | "2B" | "3B";
+  stage_label: string;
+  stage_base_rate_pct: number;
+  close: number;
+  ret_1d_pct: number;
+  ret_10d_pct: number;
+  ret_20d_pct: number;
+  pre_ret_20d_pct: number;
+  streak_limit_up: number;
+  gap_to_mkt_height: number;
+  is_board_leader: boolean;
+  board_lu_count: number;
+  amount_yi: number;
+  turnover_rate: number;
+  vol_ratio_5d: number;
+  float_mv_yi: number;
+  pos_60d_pct: number;
+  dragon_gene_prob_pct: number;
+  next_board_promote_prob_pct: number;
+  lift_vs_base: number;
+  expected_10d_peak_p50_pct: number;
+  fwd_5d_win_rate_pct: number;
+  fwd_5d_median_pct: number;
+  avg_similarity_pct: number;
+  pillars: DragonPillars;
+  evidence_tags: string[];
+  risk_tags: string[];
+  event_verify_hints: string[];
+  top_true_dragons: LaunchAnalogMatch[];
+  top_analogs: LaunchAnalogMatch[];
+};
+
+export type DivAnalogMatch = {
+  ts_code: string;
+  name: string;
+  div_date: number;
+  div_type_cn: string;
+  similarity_pct: number;
+  peak_streak: number;
+  resumed_consensus: boolean;
+  a_kill_drop: boolean;
+  fwd_1d_pct: number;
+  f5_max_pct: number;
+  f5_min_pct: number;
+};
+
+export type DivergenceCandidateRow = {
+  ts_code: string;
+  symbol: string;
+  name: string;
+  board: string;
+  related_board: string | null;
+  div_type: string;
+  div_type_cn: string;
+  verdict: "HEALTHY_DIVERGENCE" | "MIXED_GAME" | "DISTRIBUTION_TOP";
+  verdict_cn: string;
+  close: number;
+  ret_1d_pct: number;
+  ret_5d_pct: number;
+  ret_10d_pct: number;
+  peak_streak: number;
+  gap_to_mkt_height: number;
+  reg_headroom_boards: number;
+  amount_yi: number;
+  turnover_rate: number;
+  vol_ratio_5d: number;
+  consensus_resume_prob_pct: number;
+  a_kill_top_prob_pct: number;
+  fwd_1d_median_pct: number;
+  f5_max_median_pct: number;
+  f5_min_median_pct: number;
+  avg_similarity_pct: number;
+  next_day_watch_plan: string;
+  evidence_tags: string[];
+  risk_tags: string[];
+  top_analogs: DivAnalogMatch[];
+};
+
+export type MarketEnvironmentSnap = {
+  cycle_state: string;
+  cycle_state_cn: string;
+  market_max_streak: number;
+  market_up_ratio_pct: number;
+  market_loss_effect: number;
+  market_lu_count: number;
+  env_verdict: string;
+};
+
+export type DragonLifecycleResponse = {
+  ok: boolean;
+  engine_version: string;
+  as_of_date: number;
+  k_neighbors: number;
+  market_loss_effect: number;
+  market_env: MarketEnvironmentSnap;
+  launch_benchmark: LaunchBenchmark;
+  divergence_benchmarks: DivergenceBenchmark[];
+  launch_candidates: LaunchCandidateRow[];
+  divergence_candidates: DivergenceCandidateRow[];
+  elapsed_ms: number;
+  note: string;
+};
+
+export function fetchDragonLifecycle(date = "latest", k = 40, limit = 35) {
+  const p = new URLSearchParams({ date, k: String(k), limit: String(limit) });
+  return getJson<DragonLifecycleResponse>(`/api/market/dragon-radar?${p}`);
 }
 
 export function fetchSyncStatus() {
